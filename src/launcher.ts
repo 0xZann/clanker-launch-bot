@@ -7,6 +7,7 @@ import {
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { base } from "viem/chains";
+import { createSeller } from "./seller.js";
 
 export type RewardRecipient = { recipient: `0x${string}`; bps: number };
 
@@ -83,7 +84,9 @@ export function createLauncher(privateKey: `0x${string}`, rpcUrl: string) {
     return clanker.claimRewards({ token, rewardRecipient: account.address });
   }
 
-  return { address: account.address, launch, availableFees, claimFees };
+  const seller = createSeller(publicClient, wallet);
+
+  return { address: account.address, launch, availableFees, claimFees, seller };
 }
 
 export type Launcher = ReturnType<typeof createLauncher>;

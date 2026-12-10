@@ -12,6 +12,7 @@ Bot Telegram buat launch token Clanker v5 di Base, multi-wallet, claim creator f
 | `/importwallet` | Import private key (pesan lo langsung dihapus) |
 | `/renamewallet` | Ganti nama wallet aktif |
 | `/track` | Daftarin token lama biar fee-nya bisa di-claim |
+| `/sell` | Jual token ke ETH (25/50/75/100%), ada perkiraan hasil & konfirmasi |
 | `/claim` | Cek & claim creator fee semua wallet |
 | `/cancel` | Batalin proses |
 
@@ -30,6 +31,7 @@ Private key disimpen terenkripsi (AES-256-GCM) pakai `WALLET_SECRET`.
 `npm install` → `cp .env.example .env` → isi → `npm start`
 
 ## Catatan
+- Jual lewat Uniswap V4 Universal Router. Penjualan pertama per token butuh 2 transaksi approve dulu (token → Permit2 → router). Tes pertama pakai jumlah kecil.
 - Kalau lo isi `WALLET_SECRET` manual, jangan diganti setelah ada wallet tersimpan.
 - Backup private key tiap wallet baru. Kalau volume kehapus, satu-satunya cadangan ya backup lo.
 - Gambar: kirim foto langsung di langkah 3 kalau `PINATA_JWT` diisi (auto upload ke IPFS), atau kirim link ipfs:// / https://.

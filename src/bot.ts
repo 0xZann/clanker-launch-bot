@@ -56,7 +56,7 @@ const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replac
 const short = (a: string) => `${a.slice(0, 6)}…${a.slice(-4)}`;
 const eth = (wei: bigint) => {
   const n = Number(formatEther(wei));
-  return n === 0 ? "0" : n < 0.0001 ? "<0.0001" : n.toFixed(4).replace(/\.?0+$/, "");
+  return n === 0 ? "0" : n < 0.0001 ? "~0" : n.toFixed(4).replace(/\.?0+$/, "");
 };
 const html = { parse_mode: "HTML" as const, link_preview_options: { is_disabled: true } };
 const errMsg = (e: unknown) => (typeof e === "string" ? e : (e as Error)?.message ?? String(e));

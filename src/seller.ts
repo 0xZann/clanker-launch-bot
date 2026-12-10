@@ -95,6 +95,12 @@ type PoolKey = {
 
 const lower = (a: string) => a.toLowerCase();
 
+function explain(msg: string): string {
+  if (msg.includes("0xd81b2f2e")) return "Izin Permit2 belum kebaca sama RPC (AllowanceExpired). Coba lagi, atau ganti RPC_URL ke Alchemy.";
+  if (msg.includes("0x8b063d73")) return "Harga gerak lewat batas slippage (V4TooLittleReceived). Coba lagi atau naikin SELL_SLIPPAGE_PCT.";
+  return msg.split("\n")[0];
+}
+
 export function createSeller(
   publicClient: PublicClient,
   wallet: WalletClient<Transport, Chain, Account>,
@@ -160,6 +166,15 @@ export function createSeller(
     return result[0];
   }
 
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  async function permit2Ready(token: Address, amountIn: bigint) {
+    const [amt, exp] = await publicClient.readContract({
+      address: PERMIT2, abi: permit2Abi, functionName: "allowance", args: [me, token, UNIVERSAL_ROUTER],
+    });
+    return amt >= amountIn && exp > Math.floor(Date.now() / 1000) + 60;
+  }
+
   async function ensureApprovals(token: Address, amountIn: bigint) {
     const erc = await publicClient.readContract({
       address: token, abi: erc20Abi, functionName: "allowance", args: [me, PERMIT2],
@@ -170,17 +185,21 @@ export function createSeller(
       });
       await publicClient.waitForTransactionReceipt({ hash: h });
     }
-    const [amt, exp] = await publicClient.readContract({
-      address: PERMIT2, abi: permit2Abi, functionName: "allowance", args: [me, token, UNIVERSAL_ROUTER],
-    });
-    const now = Math.floor(Date.now() / 1000);
-    if (amt < amountIn || exp < now + 300) {
+    if (!(await permit2Ready(token, amountIn))) {
+      const now = Math.floor(Date.now() / 1000);
       const h = await wallet.writeContract({
         address: PERMIT2, abi: permit2Abi, functionName: "approve",
         args: [token, UNIVERSAL_ROUTER, maxUint160, now + 30 * 86400],
       });
-      await publicClient.waitForTransactionReceipt({ hash: h });
+      const rc = await publicClient.waitForTransactionReceipt({ hash: h });
+      if (rc.status !== "success") throw new Error(`Approve Permit2 gagal: https://basescan.org/tx/${h}`);
     }
+    // RPC publik kadang telat nyusul state terbaru: tunggu sampai approve-nya kebaca.
+    for (let i = 0; i < 15; i++) {
+      if (await permit2Ready(token, amountIn)) return;
+      await sleep(2000);
+    }
+    throw new Error("Approve udah masuk tapi RPC belum update. Coba lagi bentar, atau ganti RPC_URL ke Alchemy.");
   }
 
   /** Jual `amountIn` token, minimal dapet `minOut` wei ETH. */
@@ -203,13 +222,30 @@ export function createSeller(
     const deadline = BigInt(Math.floor(Date.now() / 1000) + 300);
 
     // Simulasi dulu: kalau bakal revert, berhenti di sini tanpa buang gas.
-    const { request } = await publicClient.simulateContract({
-      address: UNIVERSAL_ROUTER,
-      abi: routerAbi,
-      functionName: "execute",
-      args: [V4_SWAP, [input], deadline],
-      account: wallet.account,
-    });
+    const simulate = () =>
+      publicClient.simulateContract({
+        address: UNIVERSAL_ROUTER,
+        abi: routerAbi,
+        functionName: "execute",
+        args: [V4_SWAP, [input], deadline],
+        account: wallet.account,
+      });
+    let sim: Awaited<ReturnType<typeof simulate>> | undefined;
+    for (let i = 0; ; i++) {
+      try {
+        sim = await simulate();
+        break;
+      } catch (e) {
+        const msg = String((e as Error)?.message ?? e);
+        // 0xd81b2f2e = AllowanceExpired (Permit2) → biasanya RPC belum nyusul approve
+        if (i < 4 && msg.includes("0xd81b2f2e")) {
+          await sleep(3000);
+          continue;
+        }
+        throw new Error(explain(msg));
+      }
+    }
+    const { request } = sim;
     const hash = await wallet.writeContract(request);
     const receipt = await publicClient.waitForTransactionReceipt({ hash });
     return { hash, ok: receipt.status === "success" };

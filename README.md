@@ -32,5 +32,5 @@ Private key disimpen terenkripsi (AES-256-GCM) pakai `WALLET_SECRET`.
 ## Catatan
 - Kalau lo isi `WALLET_SECRET` manual, jangan diganti setelah ada wallet tersimpan.
 - Backup private key tiap wallet baru. Kalau volume kehapus, satu-satunya cadangan ya backup lo.
-- Gambar harus URL (ipfs:// atau https://).
+- Gambar: kirim foto langsung di langkah 3 kalau `PINATA_JWT` diisi (auto upload ke IPFS), atau kirim link ipfs:// / https://.
 - Kalau muncul "status kirim nggak pasti", cek Basescan dulu sebelum launch ulang.

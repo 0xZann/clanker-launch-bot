@@ -11,6 +11,7 @@ import {
   type RewardRecipient,
 } from "./launcher.js";
 import { createStore, resolveSecret, type StoredWallet } from "./store.js";
+import { uploadToPinata } from "./ipfs.js";
 
 // ================= config =================
 function must(key: string): string {
@@ -20,6 +21,7 @@ function must(key: string): string {
 }
 const BOT_TOKEN = must("BOT_TOKEN");
 const RPC_URL = process.env.RPC_URL || "https://mainnet.base.org";
+const PINATA_JWT = process.env.PINATA_JWT;
 const MAX_DEV_BUY = Number(process.env.MAX_DEV_BUY_ETH || "0.5");
 const ALLOWED = must("ALLOWED_USER_IDS").split(",").map((s) => s.trim()).filter(Boolean);
 const ON_RAILWAY = !!process.env.RAILWAY_PROJECT_ID;
@@ -248,7 +250,9 @@ bot.callbackQuery(/^c:(\d+)$/, async (ctx) => {
 const PROMPTS: Record<Exclude<LaunchStep, "confirm">, string> = {
   name: "1/9 · Nama token?",
   symbol: "2/9 · Ticker/simbol? (contoh: PEPE)",
-  image: "3/9 · URL gambar (ipfs:// atau https://). Ketik - buat skip.",
+  image: PINATA_JWT
+    ? "3/9 · Kirim <b>foto</b> logo token (atau link ipfs:// / https://). Ketik - buat skip."
+    : "3/9 · URL gambar (ipfs:// atau https://). Ketik - buat skip.",
   description: "4/9 · Deskripsi token. Ketik - buat skip.",
   socials: "5/9 · Link sosmed, pisah koma (X, TG, web). Ketik - buat skip.",
   buyFee: "6/9 · Buy tax (%)? Ketik - buat default 1%.",
@@ -276,6 +280,39 @@ bot.callbackQuery(/^m:(\w+)$/, async (ctx) => {
     track: startTrack, newwallet: newWallet, importwallet: startImport,
   };
   await map[ctx.match[1]]?.(ctx);
+});
+
+// ================= foto buat gambar token =================
+bot.on(["message:photo", "message:document"], async (ctx) => {
+  const s = sessions.get(ctx.from.id);
+  if (!s || s.mode !== "launch" || s.step !== "image") return;
+  if (!PINATA_JWT) return ctx.reply("Upload foto belum aktif (PINATA_JWT belum diisi). Kirim link gambarnya aja.");
+
+  const doc = ctx.message.document;
+  if (doc && !doc.mime_type?.startsWith("image/")) return ctx.reply("File-nya harus gambar.");
+  const fileId = doc ? doc.file_id : ctx.message.photo!.at(-1)!.file_id; // resolusi paling gede
+  const mime = doc?.mime_type ?? "image/jpeg";
+
+  try {
+    const wait = await ctx.reply("⏳ Upload gambar ke IPFS...");
+    const file = await ctx.api.getFile(fileId);
+    if (!file.file_path) throw new Error("Telegram nggak ngasih file-nya");
+    const r = await fetch(`https://api.telegram.org/file/bot${BOT_TOKEN}/${file.file_path}`);
+    if (!r.ok) throw new Error(`Gagal download dari Telegram (${r.status})`);
+    const buf = await r.arrayBuffer();
+    if (buf.byteLength > 5 * 1024 * 1024) throw new Error("Gambar maks 5 MB");
+
+    const ext = mime.split("/")[1]?.replace("jpeg", "jpg") || "jpg";
+    const uri = await uploadToPinata(PINATA_JWT, buf, `${s.cfg.symbol ?? "token"}.${ext}`, mime);
+    s.cfg.image = uri;
+    await ctx.api.deleteMessage(wait.chat.id, wait.message_id).catch(() => {});
+    await ctx.reply(`✅ Gambar ke-upload: <code>${uri}</code>`, html);
+    s.step = "description";
+    await ctx.reply(PROMPTS.description, html);
+  } catch (e) {
+    await ctx.reply(`⚠️ ${esc(errMsg(e))}
+Coba kirim ulang, kirim link, atau ketik - buat skip.`, html);
+  }
 });
 
 // ================= text router =================

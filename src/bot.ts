@@ -10,7 +10,7 @@ import {
   type Launcher,
   type RewardRecipient,
 } from "./launcher.js";
-import { createStore, type StoredWallet } from "./store.js";
+import { createStore, resolveSecret, type StoredWallet } from "./store.js";
 
 // ================= config =================
 function must(key: string): string {
@@ -19,7 +19,6 @@ function must(key: string): string {
   return v;
 }
 const BOT_TOKEN = must("BOT_TOKEN");
-const WALLET_SECRET = must("WALLET_SECRET");
 const RPC_URL = process.env.RPC_URL || "https://mainnet.base.org";
 const MAX_DEV_BUY = Number(process.env.MAX_DEV_BUY_ETH || "0.5");
 const ALLOWED = must("ALLOWED_USER_IDS").split(",").map((s) => s.trim()).filter(Boolean);
@@ -32,7 +31,7 @@ const PERSISTENT = !ON_RAILWAY || !!VOLUME;
 const BALANCE_POLL_MS = 30_000;
 const FEE_POLL_MS = 5 * 60_000;
 
-const store = createStore(DATA_DIR, WALLET_SECRET);
+const store = createStore(DATA_DIR, resolveSecret(DATA_DIR, process.env.WALLET_SECRET));
 const pub = publicClientFor(RPC_URL);
 const bot = new Bot(BOT_TOKEN);
 

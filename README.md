@@ -21,7 +21,7 @@ Private key disimpen terenkripsi (AES-256-GCM) pakai `WALLET_SECRET`.
 
 ## Deploy ke Railway
 1. New Project → Deploy from GitHub repo → pilih repo ini.
-2. **Variables**: isi `BOT_TOKEN`, `WALLET_SECRET`, `ALLOWED_USER_IDS`, `RPC_URL`, `MAX_DEV_BUY_ETH` (+ `PRIVATE_KEY` opsional).
+2. **Variables**: isi `BOT_TOKEN`, `ALLOWED_USER_IDS`, `RPC_URL`, `MAX_DEV_BUY_ETH` (+ `PRIVATE_KEY` opsional). `WALLET_SECRET` nggak perlu: bot bikin otomatis di volume.
 3. **Volume (WAJIB buat multi-wallet)**: klik kanan service / Command palette → *Add Volume*, mount path `/data`. Tanpa volume, wallet hasil /newwallet & /importwallet hilang tiap redeploy, jadi bot nolak bikin/import wallet.
 4. Cek Logs: harus ada `Bot jalan. N wallet, data di /data`.
 5. Jangan jalanin bot yang sama barengan di tempat lain (error 409).
@@ -30,7 +30,7 @@ Private key disimpen terenkripsi (AES-256-GCM) pakai `WALLET_SECRET`.
 `npm install` → `cp .env.example .env` → isi → `npm start`
 
 ## Catatan
-- `WALLET_SECRET` jangan diganti setelah ada wallet tersimpan, nanti key lama nggak bisa dibuka.
+- Kalau lo isi `WALLET_SECRET` manual, jangan diganti setelah ada wallet tersimpan.
 - Backup private key tiap wallet baru. Kalau volume kehapus, satu-satunya cadangan ya backup lo.
 - Gambar harus URL (ipfs:// atau https://).
 - Kalau muncul "status kirim nggak pasti", cek Basescan dulu sebelum launch ulang.

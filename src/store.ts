@@ -11,6 +11,20 @@ type Data = {
   tokens: TrackedToken[];
 };
 
+/**
+ * Kunci enkripsi wallet. Pakai ENV WALLET_SECRET kalau diisi; kalau nggak,
+ * bikin otomatis sekali dan simpen di DATA_DIR/secret.key (ikut ke volume).
+ */
+export function resolveSecret(dataDir: string, envSecret?: string): string {
+  if (envSecret) return envSecret;
+  if (!existsSync(dataDir)) mkdirSync(dataDir, { recursive: true });
+  const f = join(dataDir, "secret.key");
+  if (existsSync(f)) return readFileSync(f, "utf8").trim();
+  const s = randomBytes(32).toString("hex");
+  writeFileSync(f, s, { mode: 0o600 });
+  return s;
+}
+
 export function createStore(dataDir: string, secret: string) {
   if (!existsSync(dataDir)) mkdirSync(dataDir, { recursive: true });
   const file = join(dataDir, "store.json");

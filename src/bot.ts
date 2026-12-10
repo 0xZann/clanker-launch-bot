@@ -802,4 +802,20 @@ console.log(
   `Bot jalan. ${store.wallets().length} wallet, data di ${DATA_DIR}` +
     (PERSISTENT ? "" : " (⚠️ TANPA VOLUME, data hilang tiap redeploy)"),
 );
-bot.start();
+// Jangan sampe proses mati gara-gara error nyasar
+process.on("unhandledRejection", (e) => console.error("unhandledRejection:", errMsg(e)));
+process.on("uncaughtException", (e) => console.error("uncaughtException:", errMsg(e)));
+
+// Kalau polling Telegram putus (misal 409 pas redeploy), nyalain lagi otomatis
+async function startPolling() {
+  for (;;) {
+    try {
+      await bot.start({ drop_pending_updates: false });
+      return;
+    } catch (e) {
+      console.error("Polling berhenti, restart 5 detik lagi:", errMsg(e));
+      await new Promise((r) => setTimeout(r, 5000));
+    }
+  }
+}
+startPolling();

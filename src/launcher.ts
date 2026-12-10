@@ -33,9 +33,12 @@ function platformOf(url: string): string {
   return "website";
 }
 
+// Batas waktu per request RPC biar bot nggak nge-hang kalau RPC lemot
+const RPC_OPTS = { timeout: 15_000, retryCount: 2 };
+
 let sharedPublic: PublicClient | undefined;
 export function publicClientFor(rpcUrl: string): PublicClient {
-  sharedPublic ??= createPublicClient({ chain: base, transport: http(rpcUrl) }) as PublicClient;
+  sharedPublic ??= createPublicClient({ chain: base, transport: http(rpcUrl, RPC_OPTS) }) as PublicClient;
   return sharedPublic;
 }
 
@@ -44,7 +47,7 @@ export function createLauncher(privateKey: `0x${string}`, rpcUrl: string) {
   // nonceManager: nonce diurus lokal, biar nggak "nonce too low" kalau RPC telat update
   const account = privateKeyToAccount(privateKey, { nonceManager });
   const publicClient = publicClientFor(rpcUrl);
-  const wallet = createWalletClient({ account, chain: base, transport: http(rpcUrl) });
+  const wallet = createWalletClient({ account, chain: base, transport: http(rpcUrl, RPC_OPTS) });
   const clanker = new Clanker({ wallet, publicClient });
 
   async function launch(cfg: LaunchConfig) {

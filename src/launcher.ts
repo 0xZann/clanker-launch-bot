@@ -5,7 +5,7 @@ import {
   http,
   type PublicClient,
 } from "viem";
-import { privateKeyToAccount } from "viem/accounts";
+import { nonceManager, privateKeyToAccount } from "viem/accounts";
 import { base } from "viem/chains";
 import { createSeller } from "./seller.js";
 
@@ -40,7 +40,8 @@ export function publicClientFor(rpcUrl: string): PublicClient {
 
 /** Satu instance per wallet. */
 export function createLauncher(privateKey: `0x${string}`, rpcUrl: string) {
-  const account = privateKeyToAccount(privateKey);
+  // nonceManager: nonce diurus lokal, biar nggak "nonce too low" kalau RPC telat update
+  const account = privateKeyToAccount(privateKey, { nonceManager });
   const publicClient = publicClientFor(rpcUrl);
   const wallet = createWalletClient({ account, chain: base, transport: http(rpcUrl) });
   const clanker = new Clanker({ wallet, publicClient });

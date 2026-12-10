@@ -1,5 +1,6 @@
 import { Clanker } from "clanker-sdk/v5";
 import {
+  erc20Abi,
   createPublicClient,
   createWalletClient,
   http,
@@ -87,7 +88,30 @@ export function createLauncher(privateKey: `0x${string}`, rpcUrl: string) {
 
   const seller = createSeller(publicClient, wallet);
 
-  return { address: account.address, launch, availableFees, claimFees, seller };
+  /** Kirim ETH. Balikin hash + status. */
+  async function sendEth(to: `0x${string}`, value: bigint) {
+    const hash = await wallet.sendTransaction({ to, value });
+    const rc = await publicClient.waitForTransactionReceipt({ hash });
+    return { hash, ok: rc.status === "success" };
+  }
+
+  /** Saldo ETH maksimal yang bisa dikirim (dikurangin cadangan gas). */
+  async function maxSendableEth() {
+    const [bal, fees] = await Promise.all([
+      publicClient.getBalance({ address: account.address }),
+      publicClient.estimateFeesPerGas(),
+    ]);
+    const reserve = 21_000n * (fees.maxFeePerGas ?? 0n) * 2n; // 2x biar aman
+    return bal > reserve ? bal - reserve : 0n;
+  }
+
+  async function sendToken(token: `0x${string}`, to: `0x${string}`, amount: bigint) {
+    const hash = await wallet.writeContract({ address: token, abi: erc20Abi, functionName: "transfer", args: [to, amount] });
+    const rc = await publicClient.waitForTransactionReceipt({ hash });
+    return { hash, ok: rc.status === "success" };
+  }
+
+  return { address: account.address, launch, availableFees, claimFees, seller, sendEth, maxSendableEth, sendToken };
 }
 
 export type Launcher = ReturnType<typeof createLauncher>;

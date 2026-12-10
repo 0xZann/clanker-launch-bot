@@ -1,6 +1,6 @@
 import "dotenv/config";
 import { Bot, InlineKeyboard, type Context } from "grammy";
-import { formatEther, formatUnits, isAddress, type Address } from "viem";
+import { formatEther, formatUnits, isAddress, parseUnits, type Address } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { SEND_UNCERTAIN } from "clanker-sdk/v5";
 import {
@@ -71,12 +71,14 @@ async function notifyAll(text: string) {
 type LaunchStep =
   | "name" | "symbol" | "image" | "description" | "socials"
   | "buyFee" | "sellFee" | "rewards" | "devBuy" | "confirm";
+type SendAsset = { kind: "eth" } | { kind: "token"; token: Address; symbol: string; decimals: number };
 type Session =
   | { mode: "launch"; step: LaunchStep; cfg: Partial<LaunchConfig>; wallet: `0x${string}` }
   | { mode: "import" }
   | { mode: "rename" }
   | { mode: "track" }
-  | { mode: "sellca" };
+  | { mode: "sellca" }
+  | { mode: "send"; step: "to" | "amount"; asset: SendAsset; to?: Address };
 const sessions = new Map<number, Session>();
 let busy = false; // satu transaksi dalam satu waktu
 
@@ -96,6 +98,7 @@ const COMMANDS = [
   { command: "launch", description: "Launch token baru" },
   { command: "wallets", description: "Daftar wallet & pilih wallet aktif" },
   { command: "sell", description: "Jual token (25/50/75/100%)" },
+  { command: "send", description: "Kirim ETH / token ke alamat lain" },
   { command: "claim", description: "Cek & claim creator fee" },
   { command: "track", description: "Daftarin token lama buat claim fee" },
   { command: "newwallet", description: "Bikin wallet baru" },
@@ -108,7 +111,7 @@ const menuKb = () =>
   new InlineKeyboard()
     .text("🚀 Launch", "m:launch").text("👛 Wallets", "m:wallets").row()
     .text("💰 Jual token", "m:sell").text("💸 Claim fee", "m:claim").row()
-    .text("📌 Track token", "m:track").row()
+    .text("📤 Send", "m:send").text("📌 Track token", "m:track").row()
     .text("➕ Wallet baru", "m:newwallet").text("📥 Import", "m:importwallet");
 
 async function showMenu(ctx: Context) {
@@ -281,7 +284,7 @@ bot.callbackQuery(/^m:(\w+)$/, async (ctx) => {
   await ctx.answerCallbackQuery();
   const map: Record<string, (c: Context) => unknown> = {
     launch: startLaunch, wallets: showWallets, claim: showClaim,
-    track: startTrack, newwallet: newWallet, importwallet: startImport, sell: showSell,
+    track: startTrack, newwallet: newWallet, importwallet: startImport, sell: showSell, send: showSend,
   };
   await map[ctx.match[1]]?.(ctx);
 });
@@ -435,6 +438,111 @@ bot.callbackQuery("s:go", async (ctx) => {
   }
 });
 
+// ================= kirim saldo =================
+type PendingSend = { wallet: Address; asset: SendAsset; to: Address; amount: bigint };
+const pendingSend = new Map<number, PendingSend>();
+
+async function showSend(ctx: Context) {
+  const w = store.active();
+  if (!w) return ctx.reply("Belum ada wallet.");
+  const L = launcherOf(w);
+  const bal = await pub.getBalance({ address: w.address });
+  const kb = new InlineKeyboard().text(`ETH (${eth(bal)})`, "x:eth").row();
+  for (const t of store.tokensOf(w.address)) {
+    const info = await L.seller.tokenInfo(t.address).catch(() => null);
+    if (info && info.balance > 0n) kb.text(`$${t.symbol} (${fmtAmt(info.balance, info.decimals)})`, `x:t:${t.address}`).row();
+  }
+  await ctx.reply(`📤 <b>Kirim dari ${esc(w.name)}</b>\nPilih yang mau dikirim:`, { ...html, reply_markup: kb });
+}
+bot.command("send", showSend);
+
+bot.callbackQuery("x:eth", async (ctx) => {
+  await ctx.answerCallbackQuery();
+  sessions.set(ctx.from.id, { mode: "send", step: "to", asset: { kind: "eth" } });
+  await ctx.reply("📤 Kirim ETH ke alamat mana? (0x...)\n/cancel buat batal");
+});
+
+bot.callbackQuery(/^x:t:(0x[0-9a-fA-F]{40})$/, async (ctx) => {
+  await ctx.answerCallbackQuery();
+  const w = store.active();
+  if (!w) return;
+  const info = await launcherOf(w).seller.tokenInfo(ctx.match[1] as Address);
+  sessions.set(ctx.from.id, {
+    mode: "send", step: "to",
+    asset: { kind: "token", token: ctx.match[1] as Address, symbol: info.symbol, decimals: info.decimals },
+  });
+  await ctx.reply(`📤 Kirim $${esc(info.symbol)} ke alamat mana? (0x...)\n/cancel buat batal`, html);
+});
+
+async function sendStep(ctx: Context, s: Extract<Session, { mode: "send" }>, t: string) {
+  const w = store.active()!;
+  const L = launcherOf(w);
+  const sym = s.asset.kind === "eth" ? "ETH" : "$" + s.asset.symbol;
+
+  if (s.step === "to") {
+    if (!isAddress(t)) throw "Alamat nggak valid.";
+    if (t.toLowerCase() === w.address.toLowerCase()) throw "Itu alamat wallet ini sendiri.";
+    s.to = t;
+    s.step = "amount";
+    return ctx.reply(`Berapa ${esc(sym)}? Ketik angka, atau <code>max</code> buat semua.`, html);
+  }
+
+  // step amount
+  let amount: bigint;
+  if (s.asset.kind === "eth") {
+    const max = await L.maxSendableEth();
+    amount = t.toLowerCase() === "max" ? max : parseUnits(t.replace(",", "."), 18);
+    if (amount <= 0n) throw "Jumlahnya harus lebih dari 0.";
+    if (amount > max) throw `Saldo nggak cukup (maks ${eth(max)} ETH setelah cadangan gas).`;
+  } else {
+    const { balance } = await L.seller.tokenInfo(s.asset.token);
+    amount = t.toLowerCase() === "max" ? balance : parseUnits(t.replace(",", "."), s.asset.decimals);
+    if (amount <= 0n) throw "Jumlahnya harus lebih dari 0.";
+    if (amount > balance) throw "Saldo token nggak cukup.";
+  }
+
+  sessions.delete(ctx.from!.id);
+  pendingSend.set(ctx.from!.id, { wallet: w.address, asset: s.asset, to: s.to!, amount });
+  const shown = s.asset.kind === "eth" ? `${eth(amount)} ETH` : `${fmtAmt(amount, s.asset.decimals)} ${esc(sym)}`;
+  const label = store.wallets().find((x) => x.address.toLowerCase() === s.to!.toLowerCase());
+  await ctx.reply(
+    `📋 <b>Konfirmasi kirim</b>\n\n` +
+      `Jumlah: <b>${shown}</b>\nDari: ${esc(w.name)}\nKe: <code>${s.to}</code>${label ? ` (${esc(label.name)})` : ""}\n\n` +
+      `⚠️ Cek alamatnya bener. Transfer on-chain nggak bisa dibalikin.`,
+    { ...html, reply_markup: new InlineKeyboard().text("✅ Kirim", "x:go").text("❌ Batal", "x:no") },
+  );
+}
+
+bot.callbackQuery("x:no", async (ctx) => {
+  pendingSend.delete(ctx.from.id);
+  await ctx.answerCallbackQuery();
+  await ctx.editMessageReplyMarkup().catch(() => {});
+  await ctx.reply("❌ Batal kirim.");
+});
+
+bot.callbackQuery("x:go", async (ctx) => {
+  await ctx.answerCallbackQuery();
+  const p = pendingSend.get(ctx.from.id);
+  pendingSend.delete(ctx.from.id);
+  if (!p) return ctx.reply("Sesi habis, mulai lagi pakai /send");
+  const w = store.wallets().find((x) => x.address === p.wallet);
+  if (!w) return ctx.reply("Wallet nggak ketemu.");
+  if (busy) return ctx.reply("⏳ Masih ada transaksi lain, tunggu bentar.");
+  busy = true;
+  await ctx.editMessageReplyMarkup().catch(() => {});
+  try {
+    await ctx.reply("⏳ Ngirim...");
+    const L = launcherOf(w);
+    const { hash, ok } =
+      p.asset.kind === "eth" ? await L.sendEth(p.to, p.amount) : await L.sendToken(p.asset.token, p.to, p.amount);
+    await ctx.reply(ok ? `✅ Terkirim!\nhttps://basescan.org/tx/${hash}` : `❌ Transaksi gagal\nhttps://basescan.org/tx/${hash}`, html);
+  } catch (e) {
+    await ctx.reply(`❌ Gagal kirim: ${esc(errMsg(e)).split("\n")[0]}`, html);
+  } finally {
+    busy = false;
+  }
+});
+
 // ================= text router =================
 bot.on("message:text", async (ctx) => {
   const s = sessions.get(ctx.from.id);
@@ -470,6 +578,8 @@ bot.on("message:text", async (ctx) => {
       sessions.delete(ctx.from.id);
       return ctx.reply(`✅ $${esc(symbol)} didaftarin ke <b>${esc(w.name)}</b>. Cek fee-nya di /claim`, html);
     }
+
+    if (s.mode === "send") return await sendStep(ctx, s, t);
 
     if (s.mode === "sellca") {
       if (!isAddress(t)) throw "CA nggak valid.";

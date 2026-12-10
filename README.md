@@ -13,6 +13,7 @@ Bot Telegram buat launch token Clanker v5 di Base, multi-wallet, claim creator f
 | `/renamewallet` | Ganti nama wallet aktif |
 | `/track` | Daftarin token lama biar fee-nya bisa di-claim |
 | `/sell` | Jual token ke ETH (25/50/75/100%), ada perkiraan hasil & konfirmasi |
+| `/send` | Kirim ETH atau token dari wallet aktif (bisa `max`) |
 | `/claim` | Cek & claim creator fee semua wallet |
 | `/cancel` | Batalin proses |
 

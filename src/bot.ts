@@ -1,157 +1,373 @@
 import "dotenv/config";
 import { Bot, InlineKeyboard, type Context } from "grammy";
-import { isAddress } from "viem";
+import { formatEther, isAddress } from "viem";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { SEND_UNCERTAIN } from "clanker-sdk/v5";
-import { createLauncher, type LaunchConfig, type RewardRecipient } from "./launcher.js";
+import {
+  createLauncher,
+  publicClientFor,
+  type LaunchConfig,
+  type Launcher,
+  type RewardRecipient,
+} from "./launcher.js";
+import { createStore, type StoredWallet } from "./store.js";
 
-// ---------- config ----------
-const BOT_TOKEN = must("BOT_TOKEN");
-const PRIVATE_KEY = must("PRIVATE_KEY") as `0x${string}`;
-const RPC_URL = process.env.RPC_URL || "https://mainnet.base.org";
-const MAX_DEV_BUY = Number(process.env.MAX_DEV_BUY_ETH || "0.5");
-const ALLOWED = new Set(
-  must("ALLOWED_USER_IDS").split(",").map((s) => s.trim()).filter(Boolean),
-);
-
+// ================= config =================
 function must(key: string): string {
   const v = process.env[key];
-  if (!v) throw new Error(`ENV ${key} belum diisi (cek .env)`);
+  if (!v) throw new Error(`ENV ${key} belum diisi`);
   return v;
 }
+const BOT_TOKEN = must("BOT_TOKEN");
+const WALLET_SECRET = must("WALLET_SECRET");
+const RPC_URL = process.env.RPC_URL || "https://mainnet.base.org";
+const MAX_DEV_BUY = Number(process.env.MAX_DEV_BUY_ETH || "0.5");
+const ALLOWED = must("ALLOWED_USER_IDS").split(",").map((s) => s.trim()).filter(Boolean);
+const ON_RAILWAY = !!process.env.RAILWAY_PROJECT_ID;
+const VOLUME = process.env.RAILWAY_VOLUME_MOUNT_PATH;
+const DATA_DIR = process.env.DATA_DIR || VOLUME || "./data";
+// Di Railway tanpa volume, data hilang tiap redeploy → wallet baru/import bisa hilang.
+const PERSISTENT = !ON_RAILWAY || !!VOLUME;
 
-const launcher = createLauncher(PRIVATE_KEY, RPC_URL);
+const BALANCE_POLL_MS = 30_000;
+const FEE_POLL_MS = 5 * 60_000;
+
+const store = createStore(DATA_DIR, WALLET_SECRET);
+const pub = publicClientFor(RPC_URL);
 const bot = new Bot(BOT_TOKEN);
 
-// ---------- wizard state ----------
-type Step =
+// Wallet dari ENV PRIVATE_KEY otomatis jadi Wallet 1
+if (process.env.PRIVATE_KEY) {
+  const pk = process.env.PRIVATE_KEY as `0x${string}`;
+  store.addWallet("Wallet 1", privateKeyToAccount(pk).address, pk);
+}
+
+const launchers = new Map<string, Launcher>();
+function launcherOf(w: StoredWallet): Launcher {
+  const k = w.address.toLowerCase();
+  if (!launchers.has(k)) launchers.set(k, createLauncher(store.privateKeyOf(w), RPC_URL));
+  return launchers.get(k)!;
+}
+
+// ================= helpers =================
+const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const short = (a: string) => `${a.slice(0, 6)}…${a.slice(-4)}`;
+const eth = (wei: bigint) => {
+  const n = Number(formatEther(wei));
+  return n === 0 ? "0" : n < 0.0001 ? "<0.0001" : n.toFixed(4).replace(/\.?0+$/, "");
+};
+const html = { parse_mode: "HTML" as const, link_preview_options: { is_disabled: true } };
+const errMsg = (e: unknown) => (typeof e === "string" ? e : (e as Error)?.message ?? String(e));
+
+async function notifyAll(text: string) {
+  for (const id of ALLOWED) {
+    await bot.api.sendMessage(id, text, html).catch(() => {});
+  }
+}
+
+// ================= session / mode =================
+type LaunchStep =
   | "name" | "symbol" | "image" | "description" | "socials"
   | "buyFee" | "sellFee" | "rewards" | "devBuy" | "confirm";
-
-type Session = { step: Step; cfg: Partial<LaunchConfig> };
+type Session =
+  | { mode: "launch"; step: LaunchStep; cfg: Partial<LaunchConfig>; wallet: `0x${string}` }
+  | { mode: "import" }
+  | { mode: "rename" }
+  | { mode: "track" };
 const sessions = new Map<number, Session>();
-let launching = false; // cegah double launch
+let busy = false; // satu transaksi dalam satu waktu
 
-const SKIP = ["-", "skip", "lewat"];
-const isSkip = (t: string) => SKIP.includes(t.trim().toLowerCase());
-
-const PROMPTS: Record<Exclude<Step, "confirm">, string> = {
-  name: "1/9 — Nama token?",
-  symbol: "2/9 — Ticker/simbol? (contoh: PEPE)",
-  image: "3/9 — URL gambar (ipfs:// atau https://). Ketik - buat skip.",
-  description: "4/9 — Deskripsi token. Ketik - buat skip.",
-  socials: "5/9 — Link sosmed, pisah koma (X, TG, web). Ketik - buat skip.",
-  buyFee: "6/9 — Buy tax (%)? Ketik - buat default 1%.",
-  sellFee: "7/9 — Sell tax (%)? Ketik - buat default 1%.",
-  rewards:
-    "8/9 — Pembagian reward fee. Satu baris per wallet: `alamat bps` (total 10000).\n" +
-    "Contoh:\n`0xAbc... 7000`\n`0xDef... 3000`\nKetik - buat 100% ke wallet deployer.",
-  devBuy: `9/9 — Dev buy berapa ETH? Ketik 0 kalau nggak mau. (maks ${MAX_DEV_BUY})`,
-};
-
-// ---------- guard: cuma user yang diizinkan ----------
+// ================= guard =================
 bot.use(async (ctx, next) => {
   const id = ctx.from?.id?.toString();
-  if (!id || !ALLOWED.has(id)) {
+  if (!id || !ALLOWED.includes(id)) {
     if (ctx.chat?.type === "private") await ctx.reply("⛔ Lo nggak punya akses ke bot ini.");
     return;
   }
   await next();
 });
 
-// ---------- commands ----------
-bot.command("start", (ctx) =>
-  ctx.reply(
-    "🚀 *Clanker Launch Bot* (Base)\n\n" +
-      "/launch — mulai launch token baru\n" +
-      "/cancel — batalin proses\n" +
-      "/wallet — cek alamat & saldo deployer",
-    { parse_mode: "Markdown" },
-  ),
-);
+// ================= menu =================
+const COMMANDS = [
+  { command: "menu", description: "Buka menu utama" },
+  { command: "launch", description: "Launch token baru" },
+  { command: "wallets", description: "Daftar wallet & pilih wallet aktif" },
+  { command: "claim", description: "Cek & claim creator fee" },
+  { command: "track", description: "Daftarin token lama buat claim fee" },
+  { command: "newwallet", description: "Bikin wallet baru" },
+  { command: "importwallet", description: "Import private key" },
+  { command: "renamewallet", description: "Ganti nama wallet aktif" },
+  { command: "cancel", description: "Batalin proses" },
+];
 
-bot.command("wallet", async (ctx) => {
-  const bal = await launcher.balance();
-  await ctx.reply(`👛 \`${launcher.address}\`\nSaldo: ${bal} ETH`, { parse_mode: "Markdown" });
-});
+const menuKb = () =>
+  new InlineKeyboard()
+    .text("🚀 Launch", "m:launch").text("👛 Wallets", "m:wallets").row()
+    .text("💸 Claim fee", "m:claim").text("📌 Track token", "m:track").row()
+    .text("➕ Wallet baru", "m:newwallet").text("📥 Import", "m:importwallet");
 
+async function showMenu(ctx: Context) {
+  const w = store.active();
+  const bal = w ? eth(await pub.getBalance({ address: w.address })) : "-";
+  await ctx.reply(
+    `🚀 <b>Clanker Launch Bot</b> · Base\n\n` +
+      (w
+        ? `Wallet aktif: <b>${esc(w.name)}</b>\n<code>${w.address}</code>\nSaldo: ${bal} ETH`
+        : `Belum ada wallet. Pakai /newwallet atau /importwallet dulu.`) +
+      (PERSISTENT ? "" : `\n\n⚠️ <b>Volume Railway belum dipasang</b>, wallet baru/import bakal hilang pas redeploy.`),
+    { ...html, reply_markup: menuKb() },
+  );
+}
+
+bot.command(["start", "menu"], showMenu);
 bot.command("cancel", async (ctx) => {
   sessions.delete(ctx.from!.id);
   await ctx.reply("❌ Dibatalin.");
 });
 
-bot.command("launch", async (ctx) => {
-  sessions.set(ctx.from!.id, { step: "name", cfg: { socials: [], rewards: [] } });
-  await ctx.reply(PROMPTS.name);
+// ================= wallets =================
+async function showWallets(ctx: Context) {
+  const ws = store.wallets();
+  if (!ws.length) return ctx.reply("Belum ada wallet. Pakai /newwallet atau /importwallet.");
+  const act = store.activeIndex();
+  const bals = await Promise.all(ws.map((w) => pub.getBalance({ address: w.address }).catch(() => -1n)));
+  const lines = ws.map(
+    (w, i) =>
+      `${i === act ? "🟢" : "⚪️"} <b>${esc(w.name)}</b> <code>${short(w.address)}</code>\n` +
+      `   Saldo: ${bals[i] < 0n ? "?" : eth(bals[i])} ETH`,
+  );
+  const kb = new InlineKeyboard();
+  ws.forEach((w, i) => {
+    if (i !== act) kb.text(`Pakai ${w.name}`, `w:use:${i}`).row();
+  });
+  await ctx.reply(`👛 <b>Wallet lo</b>\n\n${lines.join("\n")}`, { ...html, reply_markup: kb });
+}
+bot.command("wallets", showWallets);
+
+bot.callbackQuery(/^w:use:(\d+)$/, async (ctx) => {
+  store.setActive(Number(ctx.match[1]));
+  await ctx.answerCallbackQuery({ text: `Aktif: ${store.active()!.name}` });
+  await ctx.deleteMessage().catch(() => {});
+  await showWallets(ctx);
 });
 
-// ---------- wizard handler ----------
+async function newWallet(ctx: Context) {
+  if (!PERSISTENT) return ctx.reply("⚠️ Pasang Volume di Railway dulu (mount ke /data), biar wallet nggak hilang pas redeploy.");
+  const pk = generatePrivateKey();
+  const addr = privateKeyToAccount(pk).address;
+  const w = store.addWallet(`Wallet ${store.wallets().length + 1}`, addr, pk);
+  const msg = await ctx.reply(
+    `✅ <b>${esc(w.name)}</b> dibuat\n<code>${addr}</code>\n\n` +
+      `🔑 Private key (tap buat lihat, <b>simpen sekarang</b>, pesan ini kehapus dalam 60 detik):\n<tg-spoiler><code>${pk}</code></tg-spoiler>`,
+    html,
+  );
+  setTimeout(() => ctx.api.deleteMessage(msg.chat.id, msg.message_id).catch(() => {}), 60_000);
+}
+bot.command("newwallet", newWallet);
+
+async function startImport(ctx: Context) {
+  if (!PERSISTENT) return ctx.reply("⚠️ Pasang Volume di Railway dulu (mount ke /data), biar wallet nggak hilang pas redeploy.");
+  sessions.set(ctx.from!.id, { mode: "import" });
+  await ctx.reply("📥 Kirim private key-nya (0x + 64 karakter). Pesan lo langsung gue hapus abis dibaca.\n/cancel buat batal.");
+}
+bot.command("importwallet", startImport);
+
+bot.command("renamewallet", async (ctx) => {
+  if (!store.active()) return ctx.reply("Belum ada wallet.");
+  sessions.set(ctx.from!.id, { mode: "rename" });
+  await ctx.reply(`✏️ Nama baru buat <b>${esc(store.active()!.name)}</b>?`, html);
+});
+
+// ================= track & claim =================
+async function startTrack(ctx: Context) {
+  if (!store.active()) return ctx.reply("Belum ada wallet.");
+  sessions.set(ctx.from!.id, { mode: "track" });
+  await ctx.reply(`📌 Kirim CA token Clanker v5 yang fee-nya masuk ke <b>${esc(store.active()!.name)}</b>.`, html);
+}
+bot.command("track", startTrack);
+
+async function showClaim(ctx: Context) {
+  const ws = store.wallets();
+  if (!ws.length) return ctx.reply("Belum ada wallet.");
+  const kb = new InlineKeyboard();
+  const lines: string[] = [];
+  for (const [i, w] of ws.entries()) {
+    const toks = store.tokensOf(w.address);
+    if (!toks.length) {
+      lines.push(`👛 <b>${esc(w.name)}</b> <code>${short(w.address)}</code>\n   Belum ada token (pakai /track)`);
+      continue;
+    }
+    let owed = 0n;
+    try {
+      owed = await launcherOf(w).availableFees(toks[0].address);
+    } catch (e) {
+      lines.push(`👛 <b>${esc(w.name)}</b>: gagal cek (${esc(errMsg(e)).slice(0, 80)})`);
+      continue;
+    }
+    lines.push(
+      `👛 <b>${esc(w.name)}</b> <code>${short(w.address)}</code>\n` +
+        `   Token: ${toks.map((t) => "$" + esc(t.symbol)).join(", ")}\n` +
+        `   Siap claim: <b>${eth(owed)} ETH</b>`,
+    );
+    if (owed > 0n) kb.text(`💸 Claim ${w.name}`, `c:${i}`).row();
+  }
+  kb.text("🔄 Refresh", "m:claim");
+  await ctx.reply(`💸 <b>Creator fee</b>\n\n${lines.join("\n\n")}\n\n<i>Satu claim narik semua fee wallet itu dari semua pool.</i>`, {
+    ...html,
+    reply_markup: kb,
+  });
+}
+bot.command("claim", showClaim);
+
+bot.callbackQuery(/^c:(\d+)$/, async (ctx) => {
+  await ctx.answerCallbackQuery();
+  const w = store.wallets()[Number(ctx.match[1])];
+  const tok = w && store.tokensOf(w.address)[0];
+  if (!w || !tok) return ctx.reply("Wallet/token nggak ketemu.");
+  if (busy) return ctx.reply("⏳ Masih ada transaksi lain, tunggu bentar.");
+  busy = true;
+  try {
+    await ctx.editMessageReplyMarkup().catch(() => {});
+    await ctx.reply(`⏳ Claim fee ${esc(w.name)}...`, html);
+    const { txHash, error } = await launcherOf(w).claimFees(tok.address);
+    if (error) return ctx.reply(`❌ Gagal: ${esc(error.message)}`, html);
+    const rc = await pub.waitForTransactionReceipt({ hash: txHash });
+    await ctx.reply(
+      rc.status === "success"
+        ? `✅ Fee ke-claim ke ${esc(w.name)}\nhttps://basescan.org/tx/${txHash}`
+        : `❌ Transaksi revert\nhttps://basescan.org/tx/${txHash}`,
+      html,
+    );
+  } catch (e) {
+    await ctx.reply(`❌ Error: ${esc(errMsg(e))}`, html);
+  } finally {
+    busy = false;
+  }
+});
+
+// ================= launch wizard =================
+const PROMPTS: Record<Exclude<LaunchStep, "confirm">, string> = {
+  name: "1/9 · Nama token?",
+  symbol: "2/9 · Ticker/simbol? (contoh: PEPE)",
+  image: "3/9 · URL gambar (ipfs:// atau https://). Ketik - buat skip.",
+  description: "4/9 · Deskripsi token. Ketik - buat skip.",
+  socials: "5/9 · Link sosmed, pisah koma (X, TG, web). Ketik - buat skip.",
+  buyFee: "6/9 · Buy tax (%)? Ketik - buat default 1%.",
+  sellFee: "7/9 · Sell tax (%)? Ketik - buat default 1%.",
+  rewards:
+    "8/9 · Pembagian reward fee. Satu baris per wallet: <code>alamat bps</code> (total 10000).\n" +
+    "Contoh:\n<code>0xAbc... 7000</code>\n<code>0xDef... 3000</code>\nKetik - buat 100% ke wallet deployer.",
+  devBuy: `9/9 · Dev buy berapa ETH? Ketik 0 kalau nggak mau. (maks ${MAX_DEV_BUY})`,
+};
+const isSkip = (t: string) => ["-", "skip", "lewat"].includes(t.trim().toLowerCase());
+
+async function startLaunch(ctx: Context) {
+  const w = store.active();
+  if (!w) return ctx.reply("Belum ada wallet. Pakai /newwallet atau /importwallet dulu.");
+  sessions.set(ctx.from!.id, { mode: "launch", step: "name", cfg: { socials: [], rewards: [] }, wallet: w.address });
+  await ctx.reply(`Launch pakai <b>${esc(w.name)}</b> (<code>${short(w.address)}</code>)\n\n${PROMPTS.name}`, html);
+}
+bot.command("launch", startLaunch);
+
+// tombol menu
+bot.callbackQuery(/^m:(\w+)$/, async (ctx) => {
+  await ctx.answerCallbackQuery();
+  const map: Record<string, (c: Context) => unknown> = {
+    launch: startLaunch, wallets: showWallets, claim: showClaim,
+    track: startTrack, newwallet: newWallet, importwallet: startImport,
+  };
+  await map[ctx.match[1]]?.(ctx);
+});
+
+// ================= text router =================
 bot.on("message:text", async (ctx) => {
   const s = sessions.get(ctx.from.id);
-  if (!s || s.step === "confirm") return;
+  if (!s) return;
   const t = ctx.message.text.trim();
-  const c = s.cfg;
+  if (t.startsWith("/")) return;
 
   try {
+    if (s.mode === "import") {
+      await ctx.deleteMessage().catch(() => {});
+      const pk = (t.startsWith("0x") ? t : `0x${t}`) as `0x${string}`;
+      if (!/^0x[0-9a-fA-F]{64}$/.test(pk)) throw "Private key nggak valid. Kirim ulang atau /cancel.";
+      const addr = privateKeyToAccount(pk).address;
+      const w = store.addWallet(`Wallet ${store.wallets().length + 1}`, addr, pk);
+      sessions.delete(ctx.from.id);
+      return ctx.reply(`✅ Ke-import sebagai <b>${esc(w.name)}</b>\n<code>${addr}</code>\nPesan private key lo udah gue hapus.`, html);
+    }
+
+    if (s.mode === "rename") {
+      if (t.length > 24) throw "Maks 24 karakter.";
+      store.renameActive(t);
+      sessions.delete(ctx.from.id);
+      return ctx.reply(`✅ Nama wallet aktif jadi <b>${esc(t)}</b>`, html);
+    }
+
+    if (s.mode === "track") {
+      if (!isAddress(t)) throw "CA nggak valid.";
+      const w = store.active()!;
+      const symbol = await pub
+        .readContract({ address: t, abi: [{ name: "symbol", type: "function", stateMutability: "view", inputs: [], outputs: [{ type: "string" }] }], functionName: "symbol" })
+        .catch(() => "?");
+      store.trackToken({ address: t, symbol, wallet: w.address });
+      sessions.delete(ctx.from.id);
+      return ctx.reply(`✅ $${esc(symbol)} didaftarin ke <b>${esc(w.name)}</b>. Cek fee-nya di /claim`, html);
+    }
+
+    // ---- launch wizard ----
+    const c = s.cfg;
+    const go = async (step: Exclude<LaunchStep, "confirm">) => {
+      s.step = step;
+      await ctx.reply(PROMPTS[step], html);
+    };
     switch (s.step) {
       case "name":
-        if (t.length < 1 || t.length > 64) throw "Nama 1–64 karakter.";
+        if (t.length > 64) throw "Nama maks 64 karakter.";
         c.name = t;
-        return next(ctx, s, "symbol");
-
+        return go("symbol");
       case "symbol":
         if (!/^[A-Za-z0-9$]{1,15}$/.test(t)) throw "Simbol 1–15 huruf/angka, tanpa spasi.";
         c.symbol = t.toUpperCase();
-        return next(ctx, s, "image");
-
+        return go("image");
       case "image":
         if (!isSkip(t)) {
           if (!/^(ipfs|https?):\/\//.test(t)) throw "Harus diawali ipfs:// atau https://";
           c.image = t;
         }
-        return next(ctx, s, "description");
-
+        return go("description");
       case "description":
         if (!isSkip(t)) c.description = t.slice(0, 1000);
-        return next(ctx, s, "socials");
-
+        return go("socials");
       case "socials":
         if (!isSkip(t)) {
           const urls = t.split(",").map((u) => u.trim()).filter(Boolean);
           if (urls.some((u) => !/^https?:\/\//.test(u))) throw "Semua link harus diawali https://";
           c.socials = urls;
         }
-        return next(ctx, s, "buyFee");
-
+        return go("buyFee");
       case "buyFee":
         c.buyFee = isSkip(t) ? 1 : parseFee(t);
-        return next(ctx, s, "sellFee");
-
+        return go("sellFee");
       case "sellFee":
         c.sellFee = isSkip(t) ? 1 : parseFee(t);
-        return next(ctx, s, "rewards");
-
+        return go("rewards");
       case "rewards":
         c.rewards = isSkip(t) ? [] : parseRewards(t);
-        return next(ctx, s, "devBuy");
-
+        return go("devBuy");
       case "devBuy": {
         const n = Number(t.replace(",", "."));
         if (!Number.isFinite(n) || n < 0) throw "Masukin angka, contoh 0.01";
-        if (n > MAX_DEV_BUY) throw `Kegedean. Maks ${MAX_DEV_BUY} ETH (ubah MAX_DEV_BUY_ETH di .env).`;
+        if (n > MAX_DEV_BUY) throw `Kegedean. Maks ${MAX_DEV_BUY} ETH (ubah MAX_DEV_BUY_ETH).`;
         c.devBuyEth = n.toString();
         s.step = "confirm";
-        return showSummary(ctx, c as LaunchConfig);
+        return showSummary(ctx, c as LaunchConfig, s.wallet);
       }
     }
   } catch (e) {
-    await ctx.reply(`⚠️ ${typeof e === "string" ? e : (e as Error).message}\nCoba lagi:`);
+    await ctx.reply(`⚠️ ${esc(errMsg(e))}`, html);
   }
 });
-
-async function next(ctx: Context, s: Session, step: Exclude<Step, "confirm">) {
-  s.step = step;
-  await ctx.reply(PROMPTS[step], { parse_mode: step === "rewards" ? "Markdown" : undefined });
-}
 
 function parseFee(t: string): number {
   const n = Number(t.replace("%", "").replace(",", "."));
@@ -174,87 +390,144 @@ function parseRewards(t: string): RewardRecipient[] {
   return list;
 }
 
-async function showSummary(ctx: Context, c: LaunchConfig) {
-  const bal = await launcher.balance();
+async function showSummary(ctx: Context, c: LaunchConfig, walletAddr: `0x${string}`) {
+  const w = store.wallets().find((x) => x.address === walletAddr)!;
+  const bal = eth(await pub.getBalance({ address: walletAddr }));
   const rewards = c.rewards.length
-    ? c.rewards.map((r) => `  • ${short(r.recipient)} — ${r.bps / 100}%`).join("\n")
-    : `  • ${short(launcher.address)} (deployer) — 100%`;
-
-  const text =
-    `📋 *Cek dulu sebelum launch*\n\n` +
-    `Nama: ${c.name}\nSimbol: $${c.symbol}\n` +
-    `Gambar: ${c.image ?? "-"}\nDeskripsi: ${c.description ?? "-"}\n` +
-    `Sosmed: ${c.socials.length ? c.socials.join(", ") : "-"}\n` +
-    `Tax: buy ${c.buyFee}% / sell ${c.sellFee}%\n` +
-    `Reward fee:\n${rewards}\n` +
-    `Dev buy: ${Number(c.devBuyEth) > 0 ? `${c.devBuyEth} ETH` : "nggak ada"}\n\n` +
-    `Wallet: \`${launcher.address}\`\nSaldo: ${bal} ETH\n\n` +
-    `⚠️ Launch itu transaksi on-chain, nggak bisa dibatalin.`;
-
+    ? c.rewards.map((r) => `  • <code>${short(r.recipient)}</code> ${r.bps / 100}%`).join("\n")
+    : `  • ${esc(w.name)} (deployer) 100%`;
   const kb = new InlineKeyboard().text("✅ Launch", "go").text("❌ Batal", "no");
-  await ctx.reply(text, { parse_mode: "Markdown", reply_markup: kb, link_preview_options: { is_disabled: true } });
+  await ctx.reply(
+    `📋 <b>Cek dulu sebelum launch</b>\n\n` +
+      `Nama: ${esc(c.name)}\nSimbol: $${esc(c.symbol)}\n` +
+      `Gambar: ${esc(c.image ?? "-")}\nDeskripsi: ${esc(c.description ?? "-")}\n` +
+      `Sosmed: ${esc(c.socials.join(", ") || "-")}\n` +
+      `Tax: buy ${c.buyFee}% / sell ${c.sellFee}%\n` +
+      `Reward fee:\n${rewards}\n` +
+      `Dev buy: ${Number(c.devBuyEth) > 0 ? `${c.devBuyEth} ETH` : "nggak ada"}\n\n` +
+      `Wallet: <b>${esc(w.name)}</b> <code>${walletAddr}</code>\nSaldo: ${bal} ETH\n\n` +
+      `⚠️ Launch itu transaksi on-chain, nggak bisa dibatalin.`,
+    { ...html, reply_markup: kb },
+  );
 }
 
-const short = (a: string) => `${a.slice(0, 6)}…${a.slice(-4)}`;
-
-// ---------- konfirmasi ----------
 bot.callbackQuery("no", async (ctx) => {
   sessions.delete(ctx.from.id);
   await ctx.answerCallbackQuery();
-  await ctx.editMessageReplyMarkup();
+  await ctx.editMessageReplyMarkup().catch(() => {});
   await ctx.reply("❌ Launch dibatalin.");
 });
 
 bot.callbackQuery("go", async (ctx) => {
   await ctx.answerCallbackQuery();
   const s = sessions.get(ctx.from.id);
-  if (!s || s.step !== "confirm") return ctx.reply("Sesi udah habis, mulai lagi pakai /launch");
-  if (launching) return ctx.reply("⏳ Masih ada launch yang jalan, tunggu bentar.");
+  if (!s || s.mode !== "launch" || s.step !== "confirm") return ctx.reply("Sesi udah habis, mulai lagi pakai /launch");
+  if (busy) return ctx.reply("⏳ Masih ada transaksi lain, tunggu bentar.");
 
-  sessions.delete(ctx.from.id); // tombol nggak bisa dipencet dua kali
-  await ctx.editMessageReplyMarkup();
-  launching = true;
+  sessions.delete(ctx.from.id);
+  await ctx.editMessageReplyMarkup().catch(() => {});
+  const w = store.wallets().find((x) => x.address === s.wallet);
+  if (!w) return ctx.reply("Wallet nggak ketemu.");
+  busy = true;
 
   try {
     await ctx.reply("🚀 Ngirim transaksi...");
-    const result = await launcher.launch(s.cfg as LaunchConfig);
+    const result = await launcherOf(w).launch(s.cfg as LaunchConfig);
 
     if (result.error) {
-      const error = result.error;
-      const raw = (error as any)?.data?.rawName;
-      if (raw === SEND_UNCERTAIN) {
+      if ((result.error as any)?.data?.rawName === SEND_UNCERTAIN) {
         return ctx.reply(
-          "⚠️ Status kirim nggak pasti — transaksi MUNGKIN udah masuk.\n" +
-            `Cek dulu wallet di https://basescan.org/address/${launcher.address} sebelum /launch lagi, biar nggak double token.`,
+          "⚠️ Status kirim nggak pasti, transaksi MUNGKIN udah masuk.\n" +
+            `Cek dulu https://basescan.org/address/${w.address} sebelum /launch lagi, biar nggak double token.`,
         );
       }
-      return ctx.reply(`❌ Gagal (belum ada yang kekirim, aman buat coba lagi):\n${error.message}`);
+      return ctx.reply(`❌ Gagal (belum ada yang kekirim, aman buat coba lagi):\n${esc(result.error.message)}`, html);
     }
-    const { txHash, expectedAddress, waitForTransaction } = result;
 
     await ctx.reply(
-      `📨 Tx terkirim: https://basescan.org/tx/${txHash}\nPrediksi alamat: \`${expectedAddress}\`\nNunggu konfirmasi...`,
-      { parse_mode: "Markdown" },
+      `📨 Tx terkirim: https://basescan.org/tx/${result.txHash}\nPrediksi CA: <code>${result.expectedAddress}</code>\nNunggu konfirmasi...`,
+      html,
     );
+    const res = await result.waitForTransaction();
+    if (res.error) return ctx.reply(`❌ Transaksi gagal: ${esc(res.error.message)}`, html);
 
-    const res = await waitForTransaction();
-    if (res.error) return ctx.reply(`❌ Transaksi gagal: ${res.error.message}`);
-
+    store.trackToken({ address: res.address, symbol: s.cfg.symbol!, wallet: w.address });
     let msg =
-      `✅ *$${s.cfg.symbol} live!*\n\n` +
-      `CA: \`${res.address}\`\n` +
+      `✅ <b>$${esc(s.cfg.symbol!)} live!</b>\n\n` +
+      `CA: <code>${res.address}</code>\n` +
       `Clanker: https://clanker.world/clanker/${res.address}\n` +
-      `Basescan: https://basescan.org/token/${res.address}`;
-    if (result.transferError) msg += `\n\n⚠️ Token jadi, tapi transfer dev buy gagal: ${result.transferError.message}`;
-    await ctx.reply(msg, { parse_mode: "Markdown", link_preview_options: { is_disabled: true } });
+      `Basescan: https://basescan.org/token/${res.address}\n\n` +
+      `Fee-nya otomatis ke-track, cek di /claim`;
+    if (result.transferError) msg += `\n\n⚠️ Token jadi, tapi transfer dev buy gagal: ${esc(result.transferError.message)}`;
+    await ctx.reply(msg, html);
   } catch (e) {
-    await ctx.reply(`❌ Error: ${(e as Error).message}`);
+    await ctx.reply(`❌ Error: ${esc(errMsg(e))}`, html);
   } finally {
-    launching = false;
+    busy = false;
   }
 });
 
+// ================= notif saldo & fee =================
+const lastBal = new Map<string, bigint>();
+const lastFee = new Map<string, bigint>();
+
+async function pollBalances() {
+  for (const w of store.wallets()) {
+    const k = w.address.toLowerCase();
+    try {
+      const bal = await pub.getBalance({ address: w.address });
+      const prev = lastBal.get(k);
+      lastBal.set(k, bal);
+      if (prev !== undefined && bal > prev) {
+        await notifyAll(
+          `💰 <b>Saldo masuk</b> +${eth(bal - prev)} ETH\n` +
+            `${esc(w.name)} <code>${short(w.address)}</code>\nSaldo sekarang: ${eth(bal)} ETH`,
+        );
+      }
+    } catch (e) {
+      console.error("poll saldo", w.address, errMsg(e));
+    }
+  }
+}
+
+async function pollFees() {
+  for (const w of store.wallets()) {
+    const tok = store.tokensOf(w.address)[0];
+    if (!tok) continue;
+    const k = w.address.toLowerCase();
+    try {
+      const owed = await launcherOf(w).availableFees(tok.address);
+      const prev = lastFee.get(k);
+      lastFee.set(k, owed);
+      if (prev !== undefined && owed > prev) {
+        await notifyAll(
+          `🪙 <b>Fee nambah</b> +${eth(owed - prev)} ETH\n` +
+            `${esc(w.name)} · siap claim: <b>${eth(owed)} ETH</b>\nClaim di /claim`,
+        );
+      }
+    } catch (e) {
+      console.error("poll fee", w.address, errMsg(e));
+    }
+  }
+}
+
+function loop(fn: () => Promise<void>, ms: number) {
+  const run = async () => {
+    await fn().catch(() => {});
+    setTimeout(run, ms);
+  };
+  run();
+}
+
+// ================= start =================
 bot.catch((err) => console.error("Bot error:", err.error));
 
-console.log(`Bot jalan. Deployer: ${launcher.address}`);
+await bot.api.setMyCommands(COMMANDS);
+loop(pollBalances, BALANCE_POLL_MS);
+loop(pollFees, FEE_POLL_MS);
+
+console.log(
+  `Bot jalan. ${store.wallets().length} wallet, data di ${DATA_DIR}` +
+    (PERSISTENT ? "" : " (⚠️ TANPA VOLUME, data hilang tiap redeploy)"),
+);
 bot.start();

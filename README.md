@@ -1,42 +1,36 @@
 # Clanker Launch Bot (Base)
 
-Bot Telegram buat launch token Clanker v5 di Base: dev buy, gambar/deskripsi/sosmed, bagi reward fee, sama buy/sell tax.
+Bot Telegram buat launch token Clanker v5 di Base, multi-wallet, claim creator fee, plus notif saldo & fee masuk.
 
-## Setup
+## Fitur
+| Command | Fungsi |
+|---|---|
+| `/menu` | Menu utama + tombol |
+| `/launch` | Launch token (dev buy, gambar, deskripsi, sosmed, tax, bagi reward) |
+| `/wallets` | Daftar wallet, saldo, pilih wallet aktif |
+| `/newwallet` | Bikin wallet baru (private key muncul sekali, kehapus 60 detik) |
+| `/importwallet` | Import private key (pesan lo langsung dihapus) |
+| `/renamewallet` | Ganti nama wallet aktif |
+| `/track` | Daftarin token lama biar fee-nya bisa di-claim |
+| `/claim` | Cek & claim creator fee semua wallet |
+| `/cancel` | Batalin proses |
 
-1. Install Node.js 20+.
-2. `npm install`
-3. `cp .env.example .env`, terus isi:
-   - `BOT_TOKEN`: dari @BotFather
-   - `PRIVATE_KEY`: wallet **khusus deploy** (jangan wallet utama), isi ETH secukupnya
-   - `ALLOWED_USER_IDS`: user ID Telegram lo (cek di @userinfobot)
-   - `RPC_URL`: RPC Base sendiri lebih stabil daripada yang public
-4. `npm start`
+Notif otomatis: **saldo ETH masuk** (cek tiap 30 detik) dan **fee nambah** (cek tiap 5 menit).
 
-## Deploy ke Railway (nyala 24 jam)
+Private key disimpen terenkripsi (AES-256-GCM) pakai `WALLET_SECRET`.
 
-1. Upload folder ini ke repo GitHub **private**. File `.env` jangan ikut di-upload (udah diatur di `.gitignore`).
-2. Di railway.com: New Project → Deploy from GitHub repo → pilih repo-nya.
-3. Buka tab **Variables**, terus isi `BOT_TOKEN`, `PRIVATE_KEY`, `ALLOWED_USER_IDS`, `RPC_URL`, `MAX_DEV_BUY_ETH`.
-4. Railway bakal build dan start otomatis. Cek di tab **Deployments → Logs**, harus muncul `Bot jalan. Deployer: 0x...`.
-5. Jangan jalanin bot yang sama di laptop barengan sama Railway, nanti error 409 (bentrok).
+## Deploy ke Railway
+1. New Project → Deploy from GitHub repo → pilih repo ini.
+2. **Variables**: isi `BOT_TOKEN`, `WALLET_SECRET`, `ALLOWED_USER_IDS`, `RPC_URL`, `MAX_DEV_BUY_ETH` (+ `PRIVATE_KEY` opsional).
+3. **Volume (WAJIB buat multi-wallet)**: klik kanan service / Command palette → *Add Volume*, mount path `/data`. Tanpa volume, wallet hasil /newwallet & /importwallet hilang tiap redeploy, jadi bot nolak bikin/import wallet.
+4. Cek Logs: harus ada `Bot jalan. N wallet, data di /data`.
+5. Jangan jalanin bot yang sama barengan di tempat lain (error 409).
 
-## Pakai
-
-- `/launch`: wizard 9 langkah, ketik `-` buat skip langkah opsional
-- `/wallet`: cek alamat & saldo deployer
-- `/cancel`: batalin
-
-Sebelum kirim, bot nampilin ringkasan dan nunggu lo pencet **✅ Launch**.
-
-Format reward (total harus 10000 bps = 100%):
-```
-0xAlamat1 7000
-0xAlamat2 3000
-```
+## Lokal
+`npm install` → `cp .env.example .env` → isi → `npm start`
 
 ## Catatan
-- Gambar harus berupa URL (ipfs:// atau https://). Upload dulu ke IPFS (misal Pinata).
-- Batas tax 0–30% dicek di bot, tapi kontrak Clanker punya batas sendiri. Kalau ditolak, error-nya muncul sebelum ada transaksi yang dikirim.
-- Kalau muncul "status kirim nggak pasti", cek Basescan dulu sebelum launch ulang biar nggak ada token dobel.
-- `MAX_DEV_BUY_ETH` buat jaga-jaga kalau salah ketik nominal.
+- `WALLET_SECRET` jangan diganti setelah ada wallet tersimpan, nanti key lama nggak bisa dibuka.
+- Backup private key tiap wallet baru. Kalau volume kehapus, satu-satunya cadangan ya backup lo.
+- Gambar harus URL (ipfs:// atau https://).
+- Kalau muncul "status kirim nggak pasti", cek Basescan dulu sebelum launch ulang.

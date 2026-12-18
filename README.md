@@ -32,6 +32,7 @@ Private key disimpen terenkripsi (AES-256-GCM) pakai `WALLET_SECRET`.
 `npm install` → `cp .env.example .env` → isi → `npm start`
 
 ## Catatan
+- Nilai USD: harga ETH/USD diambil dari Coinbase (cadangan: CoinGecko), diperbarui tiap 60 detik. Kalau semua sumber gagal >30 menit, USD disembunyiin, bukan nampilin angka lama.
 - Jual lewat Uniswap V4 Universal Router. Penjualan pertama per token butuh 2 transaksi approve dulu (token → Permit2 → router). Tes pertama pakai jumlah kecil.
 - Kalau lo isi `WALLET_SECRET` manual, jangan diganti setelah ada wallet tersimpan.
 - Backup private key tiap wallet baru. Kalau volume kehapus, satu-satunya cadangan ya backup lo.

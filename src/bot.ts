@@ -12,6 +12,7 @@ import {
 } from "./launcher.js";
 import { createStore, resolveSecret, type StoredWallet } from "./store.js";
 import { uploadToPinata } from "./ipfs.js";
+import { ethUsdCached, refreshEthUsd } from "./price.js";
 
 // ================= config =================
 function must(key: string): string {
@@ -57,6 +58,20 @@ const short = (a: string) => `${a.slice(0, 6)}…${a.slice(-4)}`;
 const eth = (wei: bigint) => {
   const n = Number(formatEther(wei));
   return n === 0 ? "0" : n < 0.0001 ? "~0" : n.toFixed(4).replace(/\.?0+$/, "");
+};
+const usdFmt = (v: number) => v.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+/** " (~$55.20)" buat jumlah ETH tertentu, atau "" kalau harga belum ada. */
+const usdTag = (ethAmount: number) => {
+  const p = ethUsdCached();
+  if (!p) return "";
+  const v = ethAmount * p;
+  return v < 0.01 ? " (~$0)" : ` (~$${usdFmt(v)})`;
+};
+/** "0.0175 ETH (~$55.20)" */
+const ethv = (wei: bigint) => `${eth(wei)} ETH${usdTag(Number(formatEther(wei)))}`;
+const priceHint = () => {
+  const p = ethUsdCached();
+  return p ? `\nHarga ETH sekarang: ~$${usdFmt(p)}` : "";
 };
 const html = { parse_mode: "HTML" as const, link_preview_options: { is_disabled: true } };
 const errMsg = (e: unknown) => (typeof e === "string" ? e : (e as Error)?.message ?? String(e));
@@ -116,11 +131,11 @@ const menuKb = () =>
 
 async function showMenu(ctx: Context) {
   const w = store.active();
-  const bal = w ? eth(await pub.getBalance({ address: w.address })) : "-";
+  const bal = w ? ethv(await pub.getBalance({ address: w.address })) : "-";
   await ctx.reply(
     `🚀 <b>Clanker Launch Bot</b> · Base\n\n` +
       (w
-        ? `Wallet aktif: <b>${esc(w.name)}</b>\n<code>${w.address}</code>\nSaldo: ${bal} ETH`
+        ? `Wallet aktif: <b>${esc(w.name)}</b>\n<code>${w.address}</code>\nSaldo: ${bal}`
         : `Belum ada wallet. Pakai /newwallet atau /importwallet dulu.`) +
       (PERSISTENT ? "" : `\n\n⚠️ <b>Volume Railway belum dipasang</b>, wallet baru/import bakal hilang pas redeploy.`),
     { ...html, reply_markup: menuKb() },
@@ -142,13 +157,17 @@ async function showWallets(ctx: Context) {
   const lines = ws.map(
     (w, i) =>
       `${i === act ? "🟢" : "⚪️"} <b>${esc(w.name)}</b> <code>${short(w.address)}</code>\n` +
-      `   Saldo: ${bals[i] < 0n ? "?" : eth(bals[i])} ETH`,
+      `   Saldo: ${bals[i] < 0n ? "?" : ethv(bals[i])}`,
   );
   const kb = new InlineKeyboard();
   ws.forEach((w, i) => {
     if (i !== act) kb.text(`Pakai ${w.name}`, `w:use:${i}`).row();
   });
-  await ctx.reply(`👛 <b>Wallet lo</b>\n\n${lines.join("\n")}`, { ...html, reply_markup: kb });
+  const total = bals.reduce((a, b) => (b > 0n ? a + b : a), 0n);
+  await ctx.reply(
+    `👛 <b>Wallet lo</b>\n\n${lines.join("\n")}` + (ws.length > 1 ? `\n\n<b>Total:</b> ${ethv(total)}` : ""),
+    { ...html, reply_markup: kb },
+  );
 }
 bot.command("wallets", showWallets);
 
@@ -215,7 +234,7 @@ async function showClaim(ctx: Context) {
     lines.push(
       `👛 <b>${esc(w.name)}</b> <code>${short(w.address)}</code>\n` +
         `   Token: ${toks.map((t) => "$" + esc(t.symbol)).join(", ")}\n` +
-        `   Siap claim: <b>${eth(owed)} ETH</b>`,
+        `   Siap claim: <b>${ethv(owed)}</b>`,
     );
     if (owed > 0n) kb.text(`💸 Claim ${w.name}`, `c:${i}`).row();
   }
@@ -397,8 +416,8 @@ bot.callbackQuery(/^s:p:(\d+)$/, async (ctx) => {
     await ctx.reply(
       `📋 <b>Konfirmasi jual</b>\n\n` +
         `Jual: ${fmtAmt(amount, p.decimals)} $${esc(p.symbol)} (${pct}%)\n` +
-        `Perkiraan dapet: <b>${eth(out)} ETH</b> (udah potong tax)\n` +
-        `Minimal (slippage ${SELL_SLIPPAGE}%): ${eth(minOut)} ETH\n` +
+        `Perkiraan dapet: <b>${ethv(out)}</b> (udah potong tax)\n` +
+        `Minimal (slippage ${SELL_SLIPPAGE}%): ${ethv(minOut)}\n` +
         `Wallet: ${esc(w.name)}`,
       { ...html, reply_markup: new InlineKeyboard().text("✅ Jual", "s:go").text("❌ Batal", "s:no") },
     );
@@ -452,7 +471,7 @@ async function showSend(ctx: Context) {
     const info = await L.seller.tokenInfo(t.address).catch(() => null);
     if (info && info.balance > 0n) kb.text(`$${t.symbol} (${fmtAmt(info.balance, info.decimals)})`, `x:t:${t.address}`).row();
   }
-  await ctx.reply(`📤 <b>Kirim dari ${esc(w.name)}</b>\nPilih yang mau dikirim:`, { ...html, reply_markup: kb });
+  await ctx.reply(`📤 <b>Kirim dari ${esc(w.name)}</b>\nSaldo ETH: ${ethv(bal)}\nPilih yang mau dikirim:`, { ...html, reply_markup: kb });
 }
 bot.command("send", showSend);
 
@@ -493,7 +512,7 @@ async function sendStep(ctx: Context, s: Extract<Session, { mode: "send" }>, t: 
     const max = await L.maxSendableEth();
     amount = t.toLowerCase() === "max" ? max : parseUnits(t.replace(",", "."), 18);
     if (amount <= 0n) throw "Jumlahnya harus lebih dari 0.";
-    if (amount > max) throw `Saldo nggak cukup (maks ${eth(max)} ETH setelah cadangan gas).`;
+    if (amount > max) throw `Saldo nggak cukup (maks ${ethv(max)} setelah cadangan gas).`;
   } else {
     const { balance } = await L.seller.tokenInfo(s.asset.token);
     amount = t.toLowerCase() === "max" ? balance : parseUnits(t.replace(",", "."), s.asset.decimals);
@@ -503,7 +522,7 @@ async function sendStep(ctx: Context, s: Extract<Session, { mode: "send" }>, t: 
 
   sessions.delete(ctx.from!.id);
   pendingSend.set(ctx.from!.id, { wallet: w.address, asset: s.asset, to: s.to!, amount });
-  const shown = s.asset.kind === "eth" ? `${eth(amount)} ETH` : `${fmtAmt(amount, s.asset.decimals)} ${esc(sym)}`;
+  const shown = s.asset.kind === "eth" ? ethv(amount) : `${fmtAmt(amount, s.asset.decimals)} ${esc(sym)}`;
   const label = store.wallets().find((x) => x.address.toLowerCase() === s.to!.toLowerCase());
   await ctx.reply(
     `📋 <b>Konfirmasi kirim</b>\n\n` +
@@ -591,7 +610,7 @@ bot.on("message:text", async (ctx) => {
     const c = s.cfg;
     const go = async (step: Exclude<LaunchStep, "confirm">) => {
       s.step = step;
-      await ctx.reply(PROMPTS[step], html);
+      await ctx.reply(PROMPTS[step] + (step === "devBuy" ? priceHint() : ""), html);
     };
     switch (s.step) {
       case "name":
@@ -664,7 +683,7 @@ function parseRewards(t: string): RewardRecipient[] {
 
 async function showSummary(ctx: Context, c: LaunchConfig, walletAddr: `0x${string}`) {
   const w = store.wallets().find((x) => x.address === walletAddr)!;
-  const bal = eth(await pub.getBalance({ address: walletAddr }));
+  const bal = ethv(await pub.getBalance({ address: walletAddr }));
   const rewards = c.rewards.length
     ? c.rewards.map((r) => `  • <code>${short(r.recipient)}</code> ${r.bps / 100}%`).join("\n")
     : `  • ${esc(w.name)} (deployer) 100%`;
@@ -676,8 +695,8 @@ async function showSummary(ctx: Context, c: LaunchConfig, walletAddr: `0x${strin
       `Sosmed: ${esc(c.socials.join(", ") || "-")}\n` +
       `Tax: buy ${c.buyFee}% / sell ${c.sellFee}%\n` +
       `Reward fee:\n${rewards}\n` +
-      `Dev buy: ${Number(c.devBuyEth) > 0 ? `${c.devBuyEth} ETH` : "nggak ada"}\n\n` +
-      `Wallet: <b>${esc(w.name)}</b> <code>${walletAddr}</code>\nSaldo: ${bal} ETH\n\n` +
+      `Dev buy: ${Number(c.devBuyEth) > 0 ? `${c.devBuyEth} ETH${usdTag(Number(c.devBuyEth))}` : "nggak ada"}\n\n` +
+      `Wallet: <b>${esc(w.name)}</b> <code>${walletAddr}</code>\nSaldo: ${bal}\n\n` +
       `⚠️ Launch itu transaksi on-chain, nggak bisa dibatalin.`,
     { ...html, reply_markup: kb },
   );
@@ -752,8 +771,8 @@ async function pollBalances() {
       lastBal.set(k, bal);
       if (prev !== undefined && bal > prev) {
         await notifyAll(
-          `💰 <b>Saldo masuk</b> +${eth(bal - prev)} ETH\n` +
-            `${esc(w.name)} <code>${short(w.address)}</code>\nSaldo sekarang: ${eth(bal)} ETH`,
+          `💰 <b>Saldo masuk</b> +${ethv(bal - prev)}\n` +
+            `${esc(w.name)} <code>${short(w.address)}</code>\nSaldo sekarang: ${ethv(bal)}`,
         );
       }
     } catch (e) {
@@ -773,8 +792,8 @@ async function pollFees() {
       lastFee.set(k, owed);
       if (prev !== undefined && owed > prev) {
         await notifyAll(
-          `🪙 <b>Fee nambah</b> +${eth(owed - prev)} ETH\n` +
-            `${esc(w.name)} · siap claim: <b>${eth(owed)} ETH</b>\nClaim di /claim`,
+          `🪙 <b>Fee nambah</b> +${ethv(owed - prev)}\n` +
+            `${esc(w.name)} · siap claim: <b>${ethv(owed)}</b>\nClaim di /claim`,
         );
       }
     } catch (e) {
@@ -795,6 +814,8 @@ function loop(fn: () => Promise<void>, ms: number) {
 bot.catch((err) => console.error("Bot error:", err.error));
 
 await bot.api.setMyCommands(COMMANDS);
+await refreshEthUsd(); // harga awal biar USD langsung muncul
+loop(async () => { await refreshEthUsd(); }, 60_000);
 loop(pollBalances, BALANCE_POLL_MS);
 loop(pollFees, FEE_POLL_MS);
 

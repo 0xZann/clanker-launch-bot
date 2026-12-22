@@ -1,4 +1,4 @@
-import { Clanker } from "clanker-sdk/v5";
+import { BASE_USDC, Clanker } from "clanker-sdk/v5";
 import {
   erc20Abi,
   createPublicClient,
@@ -8,6 +8,8 @@ import {
 } from "viem";
 import { nonceManager, privateKeyToAccount } from "viem/accounts";
 import { base } from "viem/chains";
+import { isEthPair, pairInfo, type Pair } from "./pairs.js";
+import { pairRoute } from "./route.js";
 import { createSeller } from "./seller.js";
 
 export type RewardRecipient = { recipient: `0x${string}`; bps: number };
@@ -21,7 +23,8 @@ export type LaunchConfig = {
   buyFee: number; // persen
   sellFee: number; // persen
   rewards: RewardRecipient[]; // kosong = 100% ke wallet deployer
-  devBuyEth: string; // "0" = tanpa dev buy
+  pair: Pair; // token pasangan di pool
+  devBuyEth: string; // "0" = tanpa dev buy (selalu dibayar pakai ETH)
 };
 
 function platformOf(url: string): string {
@@ -57,6 +60,8 @@ export function createLauncher(privateKey: `0x${string}`, rpcUrl: string) {
         : [{ admin: account.address, recipient: account.address, bps: 10_000 }];
 
     const hasDevBuy = Number(cfg.devBuyEth) > 0;
+    // Rute ETH & USDC udah ada di SDK, sisanya kita cari sendiri.
+    const sdkRoute = isEthPair(cfg.pair) || cfg.pair.address.toLowerCase() === BASE_USDC.toLowerCase();
 
     return clanker.deploy(
       {
@@ -72,15 +77,27 @@ export function createLauncher(privateKey: `0x${string}`, rpcUrl: string) {
         tokenAdmin: account.address,
         buyFee: cfg.buyFee,
         sellFee: cfg.sellFee,
-        pool: { pairedToken: "WETH" },
+        pool: { pairedToken: isEthPair(cfg.pair) ? "WETH" : cfg.pair.address },
         rewards: { recipients: rewards },
         ...(hasDevBuy ? { devBuy: { ethAmount: cfg.devBuyEth } } : {}),
       },
-      { devBuySlippagePercent: 5 },
+      { devBuySlippagePercent: 5, ...(hasDevBuy && !sdkRoute ? { buildBuyRoute: pairRoute(publicClient) } : {}) },
     );
   }
 
-  /** Fee yang siap di-claim (wei). Saldo dihitung per penerima, gabungan semua pool. */
+  const pairCache = new Map<string, Pair>();
+  /** Pair dari token yang udah launch (nggak bisa berubah, jadi di-cache). */
+  async function pairOf(token: `0x${string}`): Promise<Pair> {
+    const k = token.toLowerCase();
+    const hit = pairCache.get(k);
+    if (hit) return hit;
+    const { quoteToken } = await clanker.getPoolConfig({ token });
+    const p = await pairInfo(publicClient, quoteToken);
+    pairCache.set(k, p);
+    return p;
+  }
+
+  /** Fee yang siap di-claim, dalam satuan terkecil pair-nya. Gabungan semua pool dengan pair yang sama. */
   function availableFees(token: `0x${string}`) {
     return clanker.availableRewards({ token, rewardRecipient: account.address });
   }
@@ -114,7 +131,7 @@ export function createLauncher(privateKey: `0x${string}`, rpcUrl: string) {
     return { hash, ok: rc.status === "success" };
   }
 
-  return { address: account.address, launch, availableFees, claimFees, seller, sendEth, maxSendableEth, sendToken };
+  return { address: account.address, launch, pairOf, availableFees, claimFees, seller, sendEth, maxSendableEth, sendToken };
 }
 
 export type Launcher = ReturnType<typeof createLauncher>;

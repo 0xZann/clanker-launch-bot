@@ -6,13 +6,13 @@ Bot Telegram buat launch token Clanker v5 di Base, multi-wallet, claim creator f
 | Command | Fungsi |
 |---|---|
 | `/menu` | Menu utama + tombol |
-| `/launch` | Launch token (dev buy, gambar, deskripsi, sosmed, tax, bagi reward) |
+| `/launch` | Launch token (pilih pair, dev buy, gambar, deskripsi, sosmed, tax, bagi reward) |
 | `/wallets` | Daftar wallet, saldo, pilih wallet aktif |
 | `/newwallet` | Bikin wallet baru (private key muncul sekali, kehapus 60 detik) |
 | `/importwallet` | Import private key (pesan lo langsung dihapus) |
 | `/renamewallet` | Ganti nama wallet aktif |
 | `/track` | Daftarin token lama biar fee-nya bisa di-claim |
-| `/sell` | Jual token ke ETH (25/50/75/100%), ada perkiraan hasil & konfirmasi |
+| `/sell` | Jual token ke pair-nya (25/50/75/100%), ada perkiraan hasil & konfirmasi |
 | `/send` | Kirim ETH atau token dari wallet aktif (bisa `max`) |
 | `/claim` | Cek & claim creator fee semua wallet |
 | `/cancel` | Batalin proses |
@@ -30,6 +30,12 @@ Private key disimpen terenkripsi (AES-256-GCM) pakai `WALLET_SECRET`.
 
 ## Lokal
 `npm install` → `cp .env.example .env` → isi → `npm start`
+
+## Pair (selain ETH)
+- Di langkah 9 `/launch`, pilih pair lewat tombol, atau ketik ticker/nama/CA. Ada 562 pair resmi Clanker v5 di Base: ETH, USDC, 18 crypto (cbBTC, AERO, BNKR, dll), dan 542 stock token (ANTc, NVDAc, TSLAc, dll). Tiap pair dicek lagi ke factory on-chain sebelum dipakai.
+- Creator fee dan hasil jual masuk dalam bentuk pair-nya. Token-nya bisa dikirim lewat `/send`.
+- Dev buy tetep dibayar pakai ETH. Buat pair selain ETH/USDC, bot nyari rute (ETH → USDC → pair) dan nyimulasiin dulu. Kalau nggak ada rute yang lolos atau pool-nya ketipisan, nggak ada transaksi yang kekirim, dan bot nawarin launch tanpa dev buy.
+- Daftar pair ada di `src/pairs-data.ts` (per 21 Des 2026). Pair baru yang belum ada di situ tetep bisa dipakai lewat CA.
 
 ## Catatan
 - Nilai USD: harga ETH/USD diambil dari Coinbase (cadangan: CoinGecko), diperbarui tiap 60 detik. Kalau semua sumber gagal >30 menit, USD disembunyiin, bukan nampilin angka lama.

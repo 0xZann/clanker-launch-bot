@@ -1,5 +1,5 @@
 /**
- * Jual token Clanker v5 ke ETH lewat Uniswap V4 Universal Router (Base).
+ * Jual token Clanker v5 ke pair-nya (ETH, USDC, stock token, dll) lewat Uniswap V4 Universal Router (Base).
  * Alur: cari PoolKey (dicocokin ke poolId on-chain) → quote → approve (Permit2) → simulate → kirim.
  */
 import { Clanker, TAX_ADDRESSES, TaxRWAERC20LaunchpadFactory_abi } from "clanker-sdk/v5";
@@ -151,11 +151,9 @@ export function createSeller(
     return { balance, decimals, symbol };
   }
 
-  /** Perkiraan ETH yang didapet (udah termasuk tax, karena hook ikut disimulasiin). */
+  /** Perkiraan pair token yang didapet (udah termasuk tax, karena hook ikut disimulasiin). */
   async function quote(token: Address, amountIn: bigint) {
-    const { key, zeroForOne, quote } = await resolvePool(token);
-    if (lower(quote) !== lower("0x0000000000000000000000000000000000000000"))
-      throw new Error("Bot cuma bisa jual token yang pair-nya ETH");
+    const { key, zeroForOne } = await resolvePool(token);
     const { result } = await publicClient.simulateContract({
       address: V4_QUOTER,
       abi: quoterAbi,
@@ -202,7 +200,7 @@ export function createSeller(
     throw new Error("Approve udah masuk tapi RPC belum update. Coba lagi bentar, atau ganti RPC_URL ke Alchemy.");
   }
 
-  /** Jual `amountIn` token, minimal dapet `minOut` wei ETH. */
+  /** Jual `amountIn` token, minimal dapet `minOut` pair token (satuan terkecil). */
   async function sell(token: Address, amountIn: bigint, minOut: bigint) {
     const { key, zeroForOne } = await resolvePool(token);
     const currencyIn = zeroForOne ? key.currency0 : key.currency1;

@@ -8,8 +8,9 @@ Bot Telegram buat launch token Clanker v5 di Base, multi-wallet, claim creator f
 | `/menu` | Menu utama + tombol |
 | `/launch` | Launch token (pilih pair, dev buy, gambar, deskripsi, sosmed, tax, bagi reward) |
 | `/wallets` | Daftar wallet, saldo, pilih wallet aktif |
-| `/newwallet` | Bikin wallet baru (private key muncul sekali, kehapus 60 detik) |
-| `/importwallet` | Import private key (pesan lo langsung dihapus) |
+| `/newwallet` | Bikin wallet baru (private key ditampilin, nggak kehapus sendiri) |
+| `/importwallet` | Import private key |
+| `/key` | Lihat private key wallet mana aja (chat pribadi doang) |
 | `/renamewallet` | Ganti nama wallet aktif |
 | `/track` | Daftarin token lama biar fee-nya bisa di-claim |
 | `/sell` | Jual token ke pair-nya (25/50/75/100%), ada perkiraan hasil & konfirmasi |

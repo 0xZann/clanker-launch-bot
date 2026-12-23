@@ -125,6 +125,7 @@ const COMMANDS = [
   { command: "track", description: "Daftarin token lama buat claim fee" },
   { command: "newwallet", description: "Bikin wallet baru" },
   { command: "importwallet", description: "Import private key" },
+  { command: "key", description: "Lihat private key wallet" },
   { command: "renamewallet", description: "Ganti nama wallet aktif" },
   { command: "cancel", description: "Batalin proses" },
 ];
@@ -134,7 +135,8 @@ const menuKb = () =>
     .text("🚀 Launch", "m:launch").text("👛 Wallets", "m:wallets").row()
     .text("💰 Jual token", "m:sell").text("💸 Claim fee", "m:claim").row()
     .text("📤 Send", "m:send").text("📌 Track token", "m:track").row()
-    .text("➕ Wallet baru", "m:newwallet").text("📥 Import", "m:importwallet");
+    .text("➕ Wallet baru", "m:newwallet").text("📥 Import", "m:importwallet").row()
+    .text("🔑 Private key", "m:key");
 
 async function showMenu(ctx: Context) {
   const w = store.active();
@@ -190,19 +192,44 @@ async function newWallet(ctx: Context) {
   const pk = generatePrivateKey();
   const addr = privateKeyToAccount(pk).address;
   const w = store.addWallet(`Wallet ${store.wallets().length + 1}`, addr, pk);
-  const msg = await ctx.reply(
-    `✅ <b>${esc(w.name)}</b> dibuat\n<code>${addr}</code>\n\n` +
-      `🔑 Private key (tap buat lihat, <b>simpen sekarang</b>, pesan ini kehapus dalam 60 detik):\n<tg-spoiler><code>${pk}</code></tg-spoiler>`,
-    html,
-  );
-  setTimeout(() => ctx.api.deleteMessage(msg.chat.id, msg.message_id).catch(() => {}), 60_000);
+  await ctx.reply(`✅ <b>${esc(w.name)}</b> dibuat\n<code>${addr}</code>`, html);
+  await showKey(ctx, w);
 }
 bot.command("newwallet", newWallet);
+
+/** Kirim private key wallet. Pesannya nggak kehapus sendiri, user yang mutusin lewat tombol. */
+async function showKey(ctx: Context, w: StoredWallet) {
+  if (ctx.chat?.type !== "private") return ctx.reply("⚠️ Private key cuma bisa dibuka di chat pribadi sama bot. Ketik /key di sana.");
+  await ctx.reply(
+    `🔑 Private key <b>${esc(w.name)}</b>\n<code>${w.address}</code>\n\n` +
+      `<tg-spoiler><code>${store.privateKeyOf(w)}</code></tg-spoiler>\n\n` +
+      `Tap buat lihat & salin. Jangan kasih ke siapa pun.`,
+    { ...html, reply_markup: new InlineKeyboard().text("🗑 Hapus pesan ini", "k:del") },
+  );
+}
+async function pickKey(ctx: Context) {
+  const ws = store.wallets();
+  if (!ws.length) return ctx.reply("Belum ada wallet. Pakai /newwallet atau /importwallet.");
+  const kb = new InlineKeyboard();
+  ws.forEach((w, i) => kb.text(`🔑 ${w.name} · ${short(w.address)}`, `k:${i}:${w.address.slice(2, 10)}`).row());
+  await ctx.reply("Mau lihat private key wallet yang mana?", { reply_markup: kb });
+}
+bot.command("key", pickKey);
+bot.callbackQuery("k:del", async (ctx) => {
+  await ctx.answerCallbackQuery();
+  await ctx.deleteMessage().catch(() => {});
+});
+bot.callbackQuery(/^k:(\d+):([0-9a-fA-F]{8})$/, async (ctx) => {
+  await ctx.answerCallbackQuery();
+  const w = store.wallets()[Number(ctx.match[1])];
+  if (!w || w.address.slice(2, 10) !== ctx.match[2]) return ctx.reply("Wallet nggak ketemu, coba /key lagi.");
+  await showKey(ctx, w).catch((e) => ctx.reply(`❌ Gagal buka private key: ${esc(errMsg(e))}`, html));
+});
 
 async function startImport(ctx: Context) {
   if (!PERSISTENT) return ctx.reply("⚠️ Pasang Volume di Railway dulu (mount ke /data), biar wallet nggak hilang pas redeploy.");
   sessions.set(ctx.from!.id, { mode: "import" });
-  await ctx.reply("📥 Kirim private key-nya (0x + 64 karakter). Pesan lo langsung gue hapus abis dibaca.\n/cancel buat batal.");
+  await ctx.reply("📥 Kirim private key-nya (0x + 64 karakter).\n/cancel buat batal.");
 }
 bot.command("importwallet", startImport);
 
@@ -364,7 +391,7 @@ bot.callbackQuery(/^m:(\w+)$/, async (ctx) => {
   await ctx.answerCallbackQuery();
   const map: Record<string, (c: Context) => unknown> = {
     launch: startLaunch, wallets: showWallets, claim: showClaim,
-    track: startTrack, newwallet: newWallet, importwallet: startImport, sell: showSell, send: showSend,
+    track: startTrack, newwallet: newWallet, importwallet: startImport, sell: showSell, send: showSend, key: pickKey,
   };
   await map[ctx.match[1]]?.(ctx);
 });
@@ -642,13 +669,12 @@ bot.on("message:text", async (ctx) => {
 
   try {
     if (s.mode === "import") {
-      await ctx.deleteMessage().catch(() => {});
       const pk = (t.startsWith("0x") ? t : `0x${t}`) as `0x${string}`;
       if (!/^0x[0-9a-fA-F]{64}$/.test(pk)) throw "Private key nggak valid. Kirim ulang atau /cancel.";
       const addr = privateKeyToAccount(pk).address;
       const w = store.addWallet(`Wallet ${store.wallets().length + 1}`, addr, pk);
       sessions.delete(ctx.from.id);
-      return ctx.reply(`✅ Ke-import sebagai <b>${esc(w.name)}</b>\n<code>${addr}</code>\nPesan private key lo udah gue hapus.`, html);
+      return ctx.reply(`✅ Ke-import sebagai <b>${esc(w.name)}</b>\n<code>${addr}</code>\nBuka private key-nya kapan aja lewat /key`, html);
     }
 
     if (s.mode === "rename") {

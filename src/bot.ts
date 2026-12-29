@@ -618,8 +618,8 @@ bot.on("message:text", async (ctx) => {
         c.name = t;
         return go("symbol");
       case "symbol":
-        if (!/^[A-Za-z0-9$]{1,15}$/.test(t)) throw "Simbol 1–15 huruf/angka, tanpa spasi.";
-        c.symbol = t.toUpperCase();
+        if (!/^\$?[A-Za-z0-9]{1,15}$/.test(t)) throw "Simbol 1–15 huruf/angka, tanpa spasi.";
+        c.symbol = t.replace(/^\$/, ""); // huruf besar/kecil ikut yang diketik
         return go("image");
       case "image":
         if (!isSkip(t)) {

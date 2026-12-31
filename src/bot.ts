@@ -13,6 +13,7 @@ import {
 import { createStore, resolveSecret, type StoredWallet } from "./store.js";
 import { uploadToPinata } from "./ipfs.js";
 import { ethUsdCached, refreshEthUsd } from "./price.js";
+import { createBalanceReader } from "./balances.js";
 
 // ================= config =================
 function must(key: string): string {
@@ -37,6 +38,7 @@ const FEE_POLL_MS = 5 * 60_000;
 
 const store = createStore(DATA_DIR, resolveSecret(DATA_DIR, process.env.WALLET_SECRET));
 const pub = publicClientFor(RPC_URL);
+const readBalances = createBalanceReader(RPC_URL);
 const bot = new Bot(BOT_TOKEN);
 
 // Wallet dari ENV PRIVATE_KEY otomatis jadi Wallet 1
@@ -75,6 +77,21 @@ const priceHint = () => {
 };
 const html = { parse_mode: "HTML" as const, link_preview_options: { is_disabled: true } };
 const errMsg = (e: unknown) => (typeof e === "string" ? e : (e as Error)?.message ?? String(e));
+
+/** Saldo semua alamat, atau null kalau semua RPC gagal. */
+async function balancesOrNull(addrs: Address[]): Promise<bigint[] | null> {
+  try {
+    return (await readBalances(addrs)).balances;
+  } catch (e) {
+    console.error("baca saldo gagal:", errMsg(e));
+    return null;
+  }
+}
+/** Saldo satu alamat buat ditampilin; "?" kalau RPC gagal, biar menu tetap kebuka. */
+async function balText(addr: Address): Promise<string> {
+  const b = await balancesOrNull([addr]);
+  return b ? ethv(b[0]) : "? (RPC lagi gagal)";
+}
 
 async function notifyAll(text: string) {
   for (const id of ALLOWED) {
@@ -131,7 +148,7 @@ const menuKb = () =>
 
 async function showMenu(ctx: Context) {
   const w = store.active();
-  const bal = w ? ethv(await pub.getBalance({ address: w.address })) : "-";
+  const bal = w ? await balText(w.address) : "-";
   await ctx.reply(
     `🚀 <b>Clanker Launch Bot</b> · Base\n\n` +
       (w
@@ -153,19 +170,23 @@ async function showWallets(ctx: Context) {
   const ws = store.wallets();
   if (!ws.length) return ctx.reply("Belum ada wallet. Pakai /newwallet atau /importwallet.");
   const act = store.activeIndex();
-  const bals = await Promise.all(ws.map((w) => pub.getBalance({ address: w.address }).catch(() => -1n)));
+  const bals = await balancesOrNull(ws.map((w) => w.address));
   const lines = ws.map(
     (w, i) =>
       `${i === act ? "🟢" : "⚪️"} <b>${esc(w.name)}</b> <code>${short(w.address)}</code>\n` +
-      `   Saldo: ${bals[i] < 0n ? "?" : ethv(bals[i])}`,
+      `   Saldo: ${bals ? ethv(bals[i]) : "?"}`,
   );
   const kb = new InlineKeyboard();
   ws.forEach((w, i) => {
     if (i !== act) kb.text(`Pakai ${w.name}`, `w:use:${i}`).row();
   });
-  const total = bals.reduce((a, b) => (b > 0n ? a + b : a), 0n);
+  const footer = !bals
+    ? "\n\n⚠️ RPC lagi gagal, saldo nggak kebaca (bukan berarti kosong). Coba /wallets lagi bentar."
+    : ws.length > 1
+      ? `\n\n<b>Total:</b> ${ethv(bals.reduce((a, b) => a + b, 0n))}`
+      : "";
   await ctx.reply(
-    `👛 <b>Wallet lo</b>\n\n${lines.join("\n")}` + (ws.length > 1 ? `\n\n<b>Total:</b> ${ethv(total)}` : ""),
+    `👛 <b>Wallet lo</b>\n\n${lines.join("\n")}${footer}`,
     { ...html, reply_markup: kb },
   );
 }
@@ -683,7 +704,7 @@ function parseRewards(t: string): RewardRecipient[] {
 
 async function showSummary(ctx: Context, c: LaunchConfig, walletAddr: `0x${string}`) {
   const w = store.wallets().find((x) => x.address === walletAddr)!;
-  const bal = ethv(await pub.getBalance({ address: walletAddr }));
+  const bal = await balText(walletAddr);
   const rewards = c.rewards.length
     ? c.rewards.map((r) => `  • <code>${short(r.recipient)}</code> ${r.bps / 100}%`).join("\n")
     : `  • ${esc(w.name)} (deployer) 100%`;
@@ -762,21 +783,31 @@ bot.callbackQuery("go", async (ctx) => {
 const lastBal = new Map<string, bigint>();
 const lastFee = new Map<string, bigint>();
 
+let lastBalBlock = 0n;
+
 async function pollBalances() {
-  for (const w of store.wallets()) {
+  const ws = store.wallets();
+  if (!ws.length) return;
+  let res: Awaited<ReturnType<typeof readBalances>>;
+  try {
+    res = await readBalances(ws.map((w) => w.address));
+  } catch (e) {
+    console.error("poll saldo", errMsg(e));
+    return;
+  }
+  // RPC cadangan bisa ketinggalan blok: data lama di-skip biar nggak ada notif palsu
+  if (res.block < lastBalBlock) return;
+  lastBalBlock = res.block;
+  for (const [i, w] of ws.entries()) {
     const k = w.address.toLowerCase();
-    try {
-      const bal = await pub.getBalance({ address: w.address });
-      const prev = lastBal.get(k);
-      lastBal.set(k, bal);
-      if (prev !== undefined && bal > prev) {
-        await notifyAll(
-          `💰 <b>Saldo masuk</b> +${ethv(bal - prev)}\n` +
-            `${esc(w.name)} <code>${short(w.address)}</code>\nSaldo sekarang: ${ethv(bal)}`,
-        );
-      }
-    } catch (e) {
-      console.error("poll saldo", w.address, errMsg(e));
+    const bal = res.balances[i];
+    const prev = lastBal.get(k);
+    lastBal.set(k, bal);
+    if (prev !== undefined && bal > prev) {
+      await notifyAll(
+        `💰 <b>Saldo masuk</b> +${ethv(bal - prev)}\n` +
+          `${esc(w.name)} <code>${short(w.address)}</code>\nSaldo sekarang: ${ethv(bal)}`,
+      );
     }
   }
 }

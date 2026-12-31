@@ -245,8 +245,9 @@ export function createSeller(
     }
     const { request } = sim;
     const hash = await wallet.writeContract(request);
-    const receipt = await publicClient.waitForTransactionReceipt({ hash });
-    return { hash, ok: receipt.status === "success" };
+    const receipt = await publicClient.waitForTransactionReceipt({ hash, timeout: 60_000 }).catch(() => null);
+    // null = udah kekirim tapi statusnya belum kebaca
+    return { hash, ok: receipt ? receipt.status === "success" : null };
   }
 
   return { tokenInfo, quote, sell };

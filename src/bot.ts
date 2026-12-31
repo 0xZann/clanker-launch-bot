@@ -342,10 +342,29 @@ async function showClaim(ctx: Context) {
   kb.text("🔄 Refresh", "m:claim");
   const empty = ws.length - withTok.length;
   if (empty) lines.push(`${empty} wallet ${withTok.length ? "lain " : ""}belum ada token ke-track (pakai /track).\n`);
+  if (results.some((x) => x.failed.length)) lines.push("⚠️ Yang gagal cek itu karena RPC, bukan berarti fee-nya kosong. Coba /claim lagi bentar.\n");
   lines.push("<i>Satu claim narik semua fee wallet itu dari semua pool dengan pair yang sama.</i>");
   await replyLines(ctx, lines, kb);
 }
-bot.command("claim", showClaim);
+let claimChecking = false;
+/** Cek fee jalan di belakang, biar perintah lain nggak ikut ngantri nungguin. Cuma baca, bukan transaksi. */
+async function startClaimCheck(ctx: Context) {
+  if (claimChecking) return ctx.reply("⏳ Fee masih dicek, tunggu bentar.");
+  claimChecking = true;
+  try {
+    await ctx.reply("⏳ Ngecek fee semua wallet...");
+  } catch (e) {
+    claimChecking = false;
+    throw e;
+  }
+  showClaim(ctx)
+    .catch(async (e) => {
+      console.error("cek claim:", errMsg(e));
+      await ctx.reply(`❌ Gagal cek fee: ${esc(errMsg(e))}`, html).catch(() => {});
+    })
+    .finally(() => { claimChecking = false; });
+}
+bot.command("claim", startClaimCheck);
 
 bot.callbackQuery(/^c:(\d+):(0x[0-9a-fA-F]{40})$/, async (ctx) => {
   await ctx.answerCallbackQuery();
@@ -434,7 +453,7 @@ bot.callbackQuery(/^p:(0x[0-9a-fA-F]{40})$/, async (ctx) => {
 bot.callbackQuery(/^m:(\w+)$/, async (ctx) => {
   await ctx.answerCallbackQuery();
   const map: Record<string, (c: Context) => unknown> = {
-    launch: startLaunch, wallets: showWallets, claim: showClaim,
+    launch: startLaunch, wallets: showWallets, claim: startClaimCheck,
     track: startTrack, newwallet: newWallet, importwallet: startImport, sell: showSell, send: showSend, key: pickKey,
   };
   await map[ctx.match[1]]?.(ctx);
@@ -485,6 +504,7 @@ async function showSell(ctx: Context) {
   const lines: string[] = [];
   for (const t of toks) {
     const bal = await launcherOf(w).seller.tokenInfo(t.address).catch(() => null);
+    if (!bal) lines.push(`⚠️ $${esc(t.symbol)}: saldo nggak kebaca (RPC gagal), bukan berarti kosong`);
     if (!bal || bal.balance === 0n) continue;
     lines.push(`• $${esc(t.symbol)}: ${fmtAmt(bal.balance, bal.decimals)}`);
     kb.text(`Jual $${t.symbol}`, `s:a:${t.address}`).row();

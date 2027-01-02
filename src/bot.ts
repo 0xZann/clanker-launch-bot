@@ -6,11 +6,16 @@ import { SEND_UNCERTAIN } from "clanker-sdk/v5";
 import {
   createLauncher,
   publicClientFor,
+  txOk,
   type LaunchConfig,
   type Launcher,
   type RewardRecipient,
 } from "./launcher.js";
-import { createStore, resolveSecret, type StoredWallet } from "./store.js";
+import {
+  ETH_PAIR, PAIR_COUNT, POPULAR_PAIRS, isEthPair, requireRegisteredPair, searchPairs, type Pair,
+} from "./pairs.js";
+import { NO_ROUTE } from "./route.js";
+import { createStore, resolveSecret, type StoredWallet, type TrackedToken } from "./store.js";
 import { uploadToPinata } from "./ipfs.js";
 import { ethUsdCached, refreshEthUsd } from "./price.js";
 import { createBalanceReader } from "./balances.js";
@@ -71,12 +76,45 @@ const usdTag = (ethAmount: number) => {
 };
 /** "0.0175 ETH (~$55.20)" */
 const ethv = (wei: bigint) => `${eth(wei)} ETH${usdTag(Number(formatEther(wei)))}`;
+/** Jumlah dalam pair token: ETH/USDC pakai nilai USD, sisanya jumlah token aja. */
+const pairv = (v: bigint, p: Pair) =>
+  isEthPair(p) ? ethv(v) : p.symbol === "USDC" ? `${fmtAmt(v, 6)} USDC` : `${fmtAmt(v, p.decimals)} ${esc(p.symbol)}`;
 const priceHint = () => {
   const p = ethUsdCached();
   return p ? `\nHarga ETH sekarang: ~$${usdFmt(p)}` : "";
 };
 const html = { parse_mode: "HTML" as const, link_preview_options: { is_disabled: true } };
-const errMsg = (e: unknown) => (typeof e === "string" ? e : (e as Error)?.message ?? String(e));
+/** Pesan error singkat. URL RPC disensor (bisa ada API key), dan dipotong biar muat di Telegram. */
+const errMsg = (e: unknown) => {
+  const v = e as { shortMessage?: string; details?: string; message?: string } | undefined;
+  const raw = typeof e === "string"
+    ? e
+    : v?.shortMessage
+      ? v.shortMessage + (v.details && !v.shortMessage.includes(v.details) ? ` (${v.details})` : "")
+      : v?.message ?? String(e);
+  return raw.split(RPC_URL).join("[RPC_URL]").slice(0, 500);
+};
+/** Balasan hasil transaksi. ok null = udah kekirim tapi statusnya belum kebaca. */
+const txResult = (ok: boolean | null, hash: string, done: string) =>
+  (ok ? `✅ ${done}` : ok === null
+    ? "⚠️ Udah kekirim, tapi statusnya belum kebaca. Cek link ini dulu sebelum ngulang, biar nggak dobel:"
+    : "❌ Transaksi revert") + `\nhttps://basescan.org/tx/${hash}`;
+
+/** Kirim teks panjang jadi beberapa pesan (batas Telegram 4096). Tombol nempel di pesan terakhir. */
+async function replyLines(ctx: Context, lines: string[], kb?: InlineKeyboard) {
+  const parts: string[] = [];
+  let cur = "";
+  for (const l of lines) {
+    if (cur && cur.length + l.length > 3800) {
+      parts.push(cur);
+      cur = "";
+    }
+    cur += (cur ? "\n" : "") + l;
+  }
+  parts.push(cur);
+  for (const [i, p] of parts.entries())
+    await ctx.reply(p, i === parts.length - 1 && kb ? { ...html, reply_markup: kb } : html);
+}
 
 /** Saldo semua alamat, atau null kalau semua RPC gagal. */
 async function balancesOrNull(addrs: Address[]): Promise<bigint[] | null> {
@@ -102,7 +140,7 @@ async function notifyAll(text: string) {
 // ================= session / mode =================
 type LaunchStep =
   | "name" | "symbol" | "image" | "description" | "socials"
-  | "buyFee" | "sellFee" | "rewards" | "devBuy" | "confirm";
+  | "buyFee" | "sellFee" | "rewards" | "pair" | "devBuy" | "confirm";
 type SendAsset = { kind: "eth" } | { kind: "token"; token: Address; symbol: string; decimals: number };
 type Session =
   | { mode: "launch"; step: LaunchStep; cfg: Partial<LaunchConfig>; wallet: `0x${string}` }
@@ -135,6 +173,7 @@ const COMMANDS = [
   { command: "track", description: "Daftarin token lama buat claim fee" },
   { command: "newwallet", description: "Bikin wallet baru" },
   { command: "importwallet", description: "Import private key" },
+  { command: "key", description: "Lihat private key wallet" },
   { command: "renamewallet", description: "Ganti nama wallet aktif" },
   { command: "cancel", description: "Batalin proses" },
 ];
@@ -144,7 +183,8 @@ const menuKb = () =>
     .text("🚀 Launch", "m:launch").text("👛 Wallets", "m:wallets").row()
     .text("💰 Jual token", "m:sell").text("💸 Claim fee", "m:claim").row()
     .text("📤 Send", "m:send").text("📌 Track token", "m:track").row()
-    .text("➕ Wallet baru", "m:newwallet").text("📥 Import", "m:importwallet");
+    .text("➕ Wallet baru", "m:newwallet").text("📥 Import", "m:importwallet").row()
+    .text("🔑 Private key", "m:key");
 
 async function showMenu(ctx: Context) {
   const w = store.active();
@@ -185,10 +225,7 @@ async function showWallets(ctx: Context) {
     : ws.length > 1
       ? `\n\n<b>Total:</b> ${ethv(bals.reduce((a, b) => a + b, 0n))}`
       : "";
-  await ctx.reply(
-    `👛 <b>Wallet lo</b>\n\n${lines.join("\n")}${footer}`,
-    { ...html, reply_markup: kb },
-  );
+  await replyLines(ctx, ["👛 <b>Wallet lo</b>\n", ...lines, footer.replace(/^\n/, "")].filter(Boolean), kb);
 }
 bot.command("wallets", showWallets);
 
@@ -204,19 +241,44 @@ async function newWallet(ctx: Context) {
   const pk = generatePrivateKey();
   const addr = privateKeyToAccount(pk).address;
   const w = store.addWallet(`Wallet ${store.wallets().length + 1}`, addr, pk);
-  const msg = await ctx.reply(
-    `✅ <b>${esc(w.name)}</b> dibuat\n<code>${addr}</code>\n\n` +
-      `🔑 Private key (tap buat lihat, <b>simpen sekarang</b>, pesan ini kehapus dalam 60 detik):\n<tg-spoiler><code>${pk}</code></tg-spoiler>`,
-    html,
-  );
-  setTimeout(() => ctx.api.deleteMessage(msg.chat.id, msg.message_id).catch(() => {}), 60_000);
+  await ctx.reply(`✅ <b>${esc(w.name)}</b> dibuat\n<code>${addr}</code>`, html);
+  await showKey(ctx, w);
 }
 bot.command("newwallet", newWallet);
+
+/** Kirim private key wallet. Pesannya nggak kehapus sendiri, user yang mutusin lewat tombol. */
+async function showKey(ctx: Context, w: StoredWallet) {
+  if (ctx.chat?.type !== "private") return ctx.reply("⚠️ Private key cuma bisa dibuka di chat pribadi sama bot. Ketik /key di sana.");
+  await ctx.reply(
+    `🔑 Private key <b>${esc(w.name)}</b>\n<code>${w.address}</code>\n\n` +
+      `<tg-spoiler><code>${store.privateKeyOf(w)}</code></tg-spoiler>\n\n` +
+      `Tap buat lihat & salin. Jangan kasih ke siapa pun.`,
+    { ...html, reply_markup: new InlineKeyboard().text("🗑 Hapus pesan ini", "k:del") },
+  );
+}
+async function pickKey(ctx: Context) {
+  const ws = store.wallets();
+  if (!ws.length) return ctx.reply("Belum ada wallet. Pakai /newwallet atau /importwallet.");
+  const kb = new InlineKeyboard();
+  ws.forEach((w, i) => kb.text(`🔑 ${w.name} · ${short(w.address)}`, `k:${i}:${w.address.slice(2, 10)}`).row());
+  await ctx.reply("Mau lihat private key wallet yang mana?", { reply_markup: kb });
+}
+bot.command("key", pickKey);
+bot.callbackQuery("k:del", async (ctx) => {
+  await ctx.answerCallbackQuery();
+  await ctx.deleteMessage().catch(() => {});
+});
+bot.callbackQuery(/^k:(\d+):([0-9a-fA-F]{8})$/, async (ctx) => {
+  await ctx.answerCallbackQuery();
+  const w = store.wallets()[Number(ctx.match[1])];
+  if (!w || w.address.slice(2, 10) !== ctx.match[2]) return ctx.reply("Wallet nggak ketemu, coba /key lagi.");
+  await showKey(ctx, w).catch((e) => ctx.reply(`❌ Gagal buka private key: ${esc(errMsg(e))}`, html));
+});
 
 async function startImport(ctx: Context) {
   if (!PERSISTENT) return ctx.reply("⚠️ Pasang Volume di Railway dulu (mount ke /data), biar wallet nggak hilang pas redeploy.");
   sessions.set(ctx.from!.id, { mode: "import" });
-  await ctx.reply("📥 Kirim private key-nya (0x + 64 karakter). Pesan lo langsung gue hapus abis dibaca.\n/cancel buat batal.");
+  await ctx.reply("📥 Kirim private key-nya (0x + 64 karakter).\n/cancel buat batal.");
 }
 bot.command("importwallet", startImport);
 
@@ -234,58 +296,91 @@ async function startTrack(ctx: Context) {
 }
 bot.command("track", startTrack);
 
+type FeeGroup = { pair: Pair; tokens: TrackedToken[]; owed: bigint };
+/** Kelompokin token wallet per pair, terus cek fee tiap pair. Yang gagal nggak nahan yang lain. */
+async function feeGroups(w: StoredWallet): Promise<{ groups: FeeGroup[]; failed: TrackedToken[] }> {
+  const L = launcherOf(w);
+  const map = new Map<string, FeeGroup>();
+  const failed: TrackedToken[] = [];
+  for (const t of store.tokensOf(w.address)) {
+    try {
+      const pair = await L.pairOf(t.address);
+      const k = pair.address.toLowerCase();
+      const g = map.get(k);
+      if (g) g.tokens.push(t);
+      else map.set(k, { pair, tokens: [t], owed: await L.availableFees(t.address) });
+    } catch (e) {
+      console.error("cek fee", t.address, errMsg(e));
+      failed.push(t);
+    }
+  }
+  return { groups: [...map.values()], failed };
+}
+
 async function showClaim(ctx: Context) {
   const ws = store.wallets();
   if (!ws.length) return ctx.reply("Belum ada wallet.");
   const kb = new InlineKeyboard();
-  const lines: string[] = [];
-  for (const [i, w] of ws.entries()) {
-    const toks = store.tokensOf(w.address);
-    if (!toks.length) {
-      lines.push(`👛 <b>${esc(w.name)}</b> <code>${short(w.address)}</code>\n   Belum ada token (pakai /track)`);
-      continue;
-    }
-    let owed = 0n;
-    try {
-      owed = await launcherOf(w).availableFees(toks[0].address);
-    } catch (e) {
-      lines.push(`👛 <b>${esc(w.name)}</b>: gagal cek (${esc(errMsg(e)).slice(0, 80)})`);
-      continue;
-    }
-    lines.push(
-      `👛 <b>${esc(w.name)}</b> <code>${short(w.address)}</code>\n` +
-        `   Token: ${toks.map((t) => "$" + esc(t.symbol)).join(", ")}\n` +
-        `   Siap claim: <b>${ethv(owed)}</b>`,
+  const lines: string[] = ["💸 <b>Creator fee</b>\n"];
+  const withTok = [...ws.entries()].filter(([, w]) => store.tokensOf(w.address).length);
+  // Fee dibayar pakai pair token-nya, jadi dihitung & di-claim per pair. Dicek 6 wallet sekaligus.
+  const results: Awaited<ReturnType<typeof feeGroups>>[] = [];
+  for (let n = 0; n < withTok.length; n += 6)
+    results.push(...(await Promise.all(withTok.slice(n, n + 6).map(([, w]) => feeGroups(w)))));
+  let buttons = 0;
+  for (const [n, [i, w]] of withTok.entries()) {
+    const { groups, failed } = results[n];
+    const rows = groups.map(
+      (g) => `   ${g.tokens.map((t) => "$" + esc(t.symbol)).join(", ")} → siap claim: <b>${pairv(g.owed, g.pair)}</b>`,
     );
-    if (owed > 0n) kb.text(`💸 Claim ${w.name}`, `c:${i}`).row();
+    if (failed.length) rows.push(`   ⚠️ Gagal cek: ${failed.map((t) => "$" + esc(t.symbol)).join(", ")}`);
+    lines.push(`👛 <b>${esc(w.name)}</b> <code>${short(w.address)}</code>`, ...rows, "");
+    // Telegram maksimal 100 tombol per pesan
+    for (const g of groups)
+      if (g.owed > 0n && buttons++ < 95) kb.text(`💸 Claim ${g.pair.symbol} · ${w.name}`, `c:${i}:${g.pair.address}`).row();
   }
   kb.text("🔄 Refresh", "m:claim");
-  await ctx.reply(`💸 <b>Creator fee</b>\n\n${lines.join("\n\n")}\n\n<i>Satu claim narik semua fee wallet itu dari semua pool.</i>`, {
-    ...html,
-    reply_markup: kb,
-  });
+  const empty = ws.length - withTok.length;
+  if (empty) lines.push(`${empty} wallet ${withTok.length ? "lain " : ""}belum ada token ke-track (pakai /track).\n`);
+  if (results.some((x) => x.failed.length)) lines.push("⚠️ Yang gagal cek itu karena RPC, bukan berarti fee-nya kosong. Coba /claim lagi bentar.\n");
+  lines.push("<i>Satu claim narik semua fee wallet itu dari semua pool dengan pair yang sama.</i>");
+  await replyLines(ctx, lines, kb);
 }
-bot.command("claim", showClaim);
+let claimChecking = false;
+/** Cek fee jalan di belakang, biar perintah lain nggak ikut ngantri nungguin. Cuma baca, bukan transaksi. */
+async function startClaimCheck(ctx: Context) {
+  if (claimChecking) return ctx.reply("⏳ Fee masih dicek, tunggu bentar.");
+  claimChecking = true;
+  try {
+    await ctx.reply("⏳ Ngecek fee semua wallet...");
+  } catch (e) {
+    claimChecking = false;
+    throw e;
+  }
+  showClaim(ctx)
+    .catch(async (e) => {
+      console.error("cek claim:", errMsg(e));
+      await ctx.reply(`❌ Gagal cek fee: ${esc(errMsg(e))}`, html).catch(() => {});
+    })
+    .finally(() => { claimChecking = false; });
+}
+bot.command("claim", startClaimCheck);
 
-bot.callbackQuery(/^c:(\d+)$/, async (ctx) => {
+bot.callbackQuery(/^c:(\d+):(0x[0-9a-fA-F]{40})$/, async (ctx) => {
   await ctx.answerCallbackQuery();
   const w = store.wallets()[Number(ctx.match[1])];
-  const tok = w && store.tokensOf(w.address)[0];
-  if (!w || !tok) return ctx.reply("Wallet/token nggak ketemu.");
+  if (!w) return ctx.reply("Wallet nggak ketemu.");
   if (busy) return ctx.reply("⏳ Masih ada transaksi lain, tunggu bentar.");
   busy = true;
   try {
     await ctx.editMessageReplyMarkup().catch(() => {});
-    await ctx.reply(`⏳ Claim fee ${esc(w.name)}...`, html);
-    const { txHash, error } = await launcherOf(w).claimFees(tok.address);
-    if (error) return ctx.reply(`❌ Gagal: ${esc(error.message)}`, html);
-    const rc = await pub.waitForTransactionReceipt({ hash: txHash });
-    await ctx.reply(
-      rc.status === "success"
-        ? `✅ Fee ke-claim ke ${esc(w.name)}\nhttps://basescan.org/tx/${txHash}`
-        : `❌ Transaksi revert\nhttps://basescan.org/tx/${txHash}`,
-      html,
-    );
+    const { groups } = await feeGroups(w);
+    const g = groups.find((x) => x.pair.address.toLowerCase() === ctx.match[2].toLowerCase());
+    if (!g) return ctx.reply("Token buat pair itu nggak ketemu, coba /claim lagi.");
+    await ctx.reply(`⏳ Claim fee ${esc(g.pair.symbol)} ${esc(w.name)}...`, html);
+    const { txHash, error } = await launcherOf(w).claimFees(g.tokens[0].address);
+    if (error) return ctx.reply(`❌ Gagal: ${esc(errMsg(error))}`, html);
+    await ctx.reply(txResult(await txOk(pub, txHash), txHash, `Fee ${esc(g.pair.symbol)} ke-claim ke ${esc(w.name)}`), html);
   } catch (e) {
     await ctx.reply(`❌ Error: ${esc(errMsg(e))}`, html);
   } finally {
@@ -295,20 +390,33 @@ bot.callbackQuery(/^c:(\d+)$/, async (ctx) => {
 
 // ================= launch wizard =================
 const PROMPTS: Record<Exclude<LaunchStep, "confirm">, string> = {
-  name: "1/9 · Nama token?",
-  symbol: "2/9 · Ticker/simbol? (contoh: PEPE)",
+  name: "1/10 · Nama token?",
+  symbol: "2/10 · Ticker/simbol? (contoh: PEPE)",
   image: PINATA_JWT
-    ? "3/9 · Kirim <b>foto</b> logo token (atau link ipfs:// / https://). Ketik - buat skip."
-    : "3/9 · URL gambar (ipfs:// atau https://). Ketik - buat skip.",
-  description: "4/9 · Deskripsi token. Ketik - buat skip.",
-  socials: "5/9 · Link sosmed, pisah koma (X, TG, web). Ketik - buat skip.",
-  buyFee: "6/9 · Buy tax (%)? Ketik - buat default 1%.",
-  sellFee: "7/9 · Sell tax (%)? Ketik - buat default 1%.",
+    ? "3/10 · Kirim <b>foto</b> logo token (atau link ipfs:// / https://). Ketik - buat skip."
+    : "3/10 · URL gambar (ipfs:// atau https://). Ketik - buat skip.",
+  description: "4/10 · Deskripsi token. Ketik - buat skip.",
+  socials: "5/10 · Link sosmed, pisah koma (X, TG, web). Ketik - buat skip.",
+  buyFee: "6/10 · Buy tax (%)? Ketik - buat default 1%.",
+  sellFee: "7/10 · Sell tax (%)? Ketik - buat default 1%.",
   rewards:
-    "8/9 · Pembagian reward fee. Satu baris per wallet: <code>alamat bps</code> (total 10000).\n" +
+    "8/10 · Pembagian reward fee. Satu baris per wallet: <code>alamat bps</code> (total 10000).\n" +
     "Contoh:\n<code>0xAbc... 7000</code>\n<code>0xDef... 3000</code>\nKetik - buat 100% ke wallet deployer.",
-  devBuy: `9/9 · Dev buy berapa ETH? Ketik 0 kalau nggak mau. (maks ${MAX_DEV_BUY})`,
+  pair:
+    `9/10 · Token-nya mau di-pair sama apa? Pilih di bawah, atau ketik ticker/nama/CA (contoh: <code>AAPL</code>, <code>Nvidia</code>).\n` +
+    `Ada ${PAIR_COUNT} pair resmi: ETH, USDC, crypto, dan stock token. Ketik - buat ETH.\n` +
+    `<i>Creator fee dan hasil jual nanti masuknya dalam bentuk pair ini.</i>`,
+  devBuy: `10/10 · Dev buy berapa ETH? Ketik 0 kalau nggak mau. (maks ${MAX_DEV_BUY})`,
 };
+/** Tombol pilihan pair, 3 per baris. */
+function pairKb(list: Pair[], withName = false) {
+  const kb = new InlineKeyboard();
+  list.forEach((p, i) => {
+    kb.text(withName ? `${p.symbol} · ${p.name}`.slice(0, 40) : p.symbol, `p:${p.address}`);
+    if (withName || i % 3 === 2) kb.row();
+  });
+  return kb;
+}
 const isSkip = (t: string) => ["-", "skip", "lewat"].includes(t.trim().toLowerCase());
 
 async function startLaunch(ctx: Context) {
@@ -319,12 +427,34 @@ async function startLaunch(ctx: Context) {
 }
 bot.command("launch", startLaunch);
 
+/** Simpen pair (setelah dicek ke factory), lanjut ke dev buy. */
+async function choosePair(ctx: Context, s: Extract<Session, { mode: "launch" }>, address: Address) {
+  const p = await requireRegisteredPair(pub, address);
+  if (s.step !== "pair") return; // keburu dipilih lewat tombol lain
+  s.cfg.pair = p;
+  s.step = "devBuy";
+  await ctx.reply(
+    `🔗 Pair: <b>${esc(p.symbol)}</b>${p.name !== p.symbol ? ` (${esc(p.name)})` : ""}\n\n` +
+      PROMPTS.devBuy +
+      (isEthPair(p) ? "" : `\nTetep bayar pakai ETH, otomatis dituker ke ${esc(p.symbol)} dulu.`) +
+      priceHint(),
+    html,
+  );
+}
+
+bot.callbackQuery(/^p:(0x[0-9a-fA-F]{40})$/, async (ctx) => {
+  await ctx.answerCallbackQuery();
+  const s = sessions.get(ctx.from.id);
+  if (!s || s.mode !== "launch" || s.step !== "pair") return ctx.reply("Langkah pilih pair udah lewat. Mulai lagi pakai /launch");
+  await choosePair(ctx, s, ctx.match[1] as Address).catch((e) => ctx.reply(`⚠️ ${esc(errMsg(e))}`, html));
+});
+
 // tombol menu
 bot.callbackQuery(/^m:(\w+)$/, async (ctx) => {
   await ctx.answerCallbackQuery();
   const map: Record<string, (c: Context) => unknown> = {
-    launch: startLaunch, wallets: showWallets, claim: showClaim,
-    track: startTrack, newwallet: newWallet, importwallet: startImport, sell: showSell, send: showSend,
+    launch: startLaunch, wallets: showWallets, claim: startClaimCheck,
+    track: startTrack, newwallet: newWallet, importwallet: startImport, sell: showSell, send: showSend, key: pickKey,
   };
   await map[ctx.match[1]]?.(ctx);
 });
@@ -374,6 +504,7 @@ async function showSell(ctx: Context) {
   const lines: string[] = [];
   for (const t of toks) {
     const bal = await launcherOf(w).seller.tokenInfo(t.address).catch(() => null);
+    if (!bal) lines.push(`⚠️ $${esc(t.symbol)}: saldo nggak kebaca (RPC gagal), bukan berarti kosong`);
     if (!bal || bal.balance === 0n) continue;
     lines.push(`• $${esc(t.symbol)}: ${fmtAmt(bal.balance, bal.decimals)}`);
     kb.text(`Jual $${t.symbol}`, `s:a:${t.address}`).row();
@@ -429,7 +560,7 @@ bot.callbackQuery(/^s:p:(\d+)$/, async (ctx) => {
     const { balance } = await launcherOf(w).seller.tokenInfo(p.token);
     const amount = pct === 100n ? balance : (balance * pct) / 100n;
     if (amount === 0n) return ctx.reply("Jumlahnya 0.");
-    const out = await launcherOf(w).seller.quote(p.token, amount);
+    const [out, pair] = await Promise.all([launcherOf(w).seller.quote(p.token, amount), launcherOf(w).pairOf(p.token)]);
     const minOut = (out * BigInt(Math.round((100 - SELL_SLIPPAGE) * 100))) / 10_000n;
     p.amount = amount;
     p.minOut = minOut;
@@ -437,8 +568,9 @@ bot.callbackQuery(/^s:p:(\d+)$/, async (ctx) => {
     await ctx.reply(
       `📋 <b>Konfirmasi jual</b>\n\n` +
         `Jual: ${fmtAmt(amount, p.decimals)} $${esc(p.symbol)} (${pct}%)\n` +
-        `Perkiraan dapet: <b>${ethv(out)}</b> (udah potong tax)\n` +
-        `Minimal (slippage ${SELL_SLIPPAGE}%): ${ethv(minOut)}\n` +
+        `Perkiraan dapet: <b>${pairv(out, pair)}</b> (udah potong tax)\n` +
+        `Minimal (slippage ${SELL_SLIPPAGE}%): ${pairv(minOut, pair)}\n` +
+        (isEthPair(pair) ? "" : `Hasilnya masuk sebagai <b>${esc(pair.symbol)}</b>, bukan ETH.\n`) +
         `Wallet: ${esc(w.name)}`,
       { ...html, reply_markup: new InlineKeyboard().text("✅ Jual", "s:go").text("❌ Batal", "s:no") },
     );
@@ -467,12 +599,9 @@ bot.callbackQuery("s:go", async (ctx) => {
   try {
     await ctx.reply("⏳ Approve (kalau perlu) & jual...");
     const { hash, ok } = await launcherOf(w).seller.sell(p.token, p.amount, p.minOut);
-    await ctx.reply(
-      ok ? `✅ Kejual!\nhttps://basescan.org/tx/${hash}` : `❌ Transaksi revert\nhttps://basescan.org/tx/${hash}`,
-      html,
-    );
+    await ctx.reply(txResult(ok, hash, "Kejual!"), html);
   } catch (e) {
-    await ctx.reply(`❌ Gagal jual (belum ada swap yang kekirim kalau gagal di simulasi):\n${esc(errMsg(e)).slice(0, 400)}`, html);
+    await ctx.reply(`❌ Gagal jual (belum ada swap yang kekirim kalau gagal di simulasi):\n${esc(errMsg(e).slice(0, 400))}`, html);
   } finally {
     busy = false;
   }
@@ -491,6 +620,15 @@ async function showSend(ctx: Context) {
   for (const t of store.tokensOf(w.address)) {
     const info = await L.seller.tokenInfo(t.address).catch(() => null);
     if (info && info.balance > 0n) kb.text(`$${t.symbol} (${fmtAmt(info.balance, info.decimals)})`, `x:t:${t.address}`).row();
+  }
+  // Pair token (USDC, stock token, dll) hasil jual / claim fee
+  const seen = new Set(store.tokensOf(w.address).map((t) => t.address.toLowerCase()));
+  for (const t of store.tokensOf(w.address)) {
+    const p = await L.pairOf(t.address).catch(() => null);
+    if (!p || isEthPair(p) || seen.has(p.address.toLowerCase())) continue;
+    seen.add(p.address.toLowerCase());
+    const info = await L.seller.tokenInfo(p.address).catch(() => null);
+    if (info && info.balance > 0n) kb.text(`${p.symbol} (${fmtAmt(info.balance, info.decimals)})`, `x:t:${p.address}`).row();
   }
   await ctx.reply(`📤 <b>Kirim dari ${esc(w.name)}</b>\nSaldo ETH: ${ethv(bal)}\nPilih yang mau dikirim:`, { ...html, reply_markup: kb });
 }
@@ -575,7 +713,7 @@ bot.callbackQuery("x:go", async (ctx) => {
     const L = launcherOf(w);
     const { hash, ok } =
       p.asset.kind === "eth" ? await L.sendEth(p.to, p.amount) : await L.sendToken(p.asset.token, p.to, p.amount);
-    await ctx.reply(ok ? `✅ Terkirim!\nhttps://basescan.org/tx/${hash}` : `❌ Transaksi gagal\nhttps://basescan.org/tx/${hash}`, html);
+    await ctx.reply(txResult(ok, hash, "Terkirim!"), html);
   } catch (e) {
     await ctx.reply(`❌ Gagal kirim: ${esc(errMsg(e)).split("\n")[0]}`, html);
   } finally {
@@ -592,13 +730,12 @@ bot.on("message:text", async (ctx) => {
 
   try {
     if (s.mode === "import") {
-      await ctx.deleteMessage().catch(() => {});
       const pk = (t.startsWith("0x") ? t : `0x${t}`) as `0x${string}`;
       if (!/^0x[0-9a-fA-F]{64}$/.test(pk)) throw "Private key nggak valid. Kirim ulang atau /cancel.";
       const addr = privateKeyToAccount(pk).address;
       const w = store.addWallet(`Wallet ${store.wallets().length + 1}`, addr, pk);
       sessions.delete(ctx.from.id);
-      return ctx.reply(`✅ Ke-import sebagai <b>${esc(w.name)}</b>\n<code>${addr}</code>\nPesan private key lo udah gue hapus.`, html);
+      return ctx.reply(`✅ Ke-import sebagai <b>${esc(w.name)}</b>\n<code>${addr}</code>\nBuka private key-nya kapan aja lewat /key`, html);
     }
 
     if (s.mode === "rename") {
@@ -631,7 +768,7 @@ bot.on("message:text", async (ctx) => {
     const c = s.cfg;
     const go = async (step: Exclude<LaunchStep, "confirm">) => {
       s.step = step;
-      await ctx.reply(PROMPTS[step] + (step === "devBuy" ? priceHint() : ""), html);
+      await ctx.reply(PROMPTS[step], { ...html, ...(step === "pair" ? { reply_markup: pairKb(POPULAR_PAIRS) } : {}) });
     };
     switch (s.step) {
       case "name":
@@ -666,7 +803,18 @@ bot.on("message:text", async (ctx) => {
         return go("rewards");
       case "rewards":
         c.rewards = isSkip(t) ? [] : parseRewards(t);
-        return go("devBuy");
+        return go("pair");
+      case "pair": {
+        if (isSkip(t)) return await choosePair(ctx, s, ETH_PAIR.address);
+        if (/^0x/i.test(t)) {
+          if (!isAddress(t)) throw "CA nggak valid.";
+          return await choosePair(ctx, s, t);
+        }
+        const hits = searchPairs(t);
+        if (!hits.length) throw `Pair "${t}" nggak ada di daftar. Coba ticker/nama lain, atau kirim CA-nya.`;
+        if (hits.length === 1) return await choosePair(ctx, s, hits[0].address);
+        return ctx.reply("🔎 Yang mana?", { ...html, reply_markup: pairKb(hits, true) });
+      }
       case "devBuy": {
         const n = Number(t.replace(",", "."));
         if (!Number.isFinite(n) || n < 0) throw "Masukin angka, contoh 0.01";
@@ -716,6 +864,7 @@ async function showSummary(ctx: Context, c: LaunchConfig, walletAddr: `0x${strin
       `Sosmed: ${esc(c.socials.join(", ") || "-")}\n` +
       `Tax: buy ${c.buyFee}% / sell ${c.sellFee}%\n` +
       `Reward fee:\n${rewards}\n` +
+      `Pair: <b>${esc(c.pair.symbol)}</b>${c.pair.name !== c.pair.symbol ? ` (${esc(c.pair.name)})` : ""}\n` +
       `Dev buy: ${Number(c.devBuyEth) > 0 ? `${c.devBuyEth} ETH${usdTag(Number(c.devBuyEth))}` : "nggak ada"}\n\n` +
       `Wallet: <b>${esc(w.name)}</b> <code>${walletAddr}</code>\nSaldo: ${bal}\n\n` +
       `⚠️ Launch itu transaksi on-chain, nggak bisa dibatalin.`,
@@ -753,7 +902,14 @@ bot.callbackQuery("go", async (ctx) => {
             `Cek dulu https://basescan.org/address/${w.address} sebelum /launch lagi, biar nggak double token.`,
         );
       }
-      return ctx.reply(`❌ Gagal (belum ada yang kekirim, aman buat coba lagi):\n${esc(result.error.message)}`, html);
+      // Rute dev buy nggak ada: tawarin launch yang sama tanpa dev buy.
+      if (result.error.message.includes(NO_ROUTE)) {
+        await ctx.reply(`⚠️ ${esc(result.error.message)}\nBelum ada yang kekirim. Kalau mau lanjut <b>tanpa dev buy</b>, cek ulang di bawah:`, html);
+        const cfg = { ...(s.cfg as LaunchConfig), devBuyEth: "0" };
+        sessions.set(ctx.from.id, { mode: "launch", step: "confirm", cfg, wallet: s.wallet });
+        return showSummary(ctx, cfg, s.wallet);
+      }
+      return ctx.reply(`❌ Gagal (belum ada yang kekirim, aman buat coba lagi):\n${esc(errMsg(result.error))}`, html);
     }
 
     await ctx.reply(
@@ -761,12 +917,12 @@ bot.callbackQuery("go", async (ctx) => {
       html,
     );
     const res = await result.waitForTransaction();
-    if (res.error) return ctx.reply(`❌ Transaksi gagal: ${esc(res.error.message)}`, html);
+    if (res.error) return ctx.reply(`❌ Transaksi gagal: ${esc(errMsg(res.error))}`, html);
 
     store.trackToken({ address: res.address, symbol: s.cfg.symbol!, wallet: w.address });
     let msg =
       `✅ <b>$${esc(s.cfg.symbol!)} live!</b>\n\n` +
-      `CA: <code>${res.address}</code>\n` +
+      `CA: <code>${res.address}</code>\nPair: ${esc(s.cfg.pair!.symbol)}\n` +
       `Clanker: https://clanker.world/clanker/${res.address}\n` +
       `Basescan: https://basescan.org/token/${res.address}\n\n` +
       `Fee-nya otomatis ke-track, cek di /claim`;
@@ -814,18 +970,17 @@ async function pollBalances() {
 
 async function pollFees() {
   for (const w of store.wallets()) {
-    const tok = store.tokensOf(w.address)[0];
-    if (!tok) continue;
-    const k = w.address.toLowerCase();
     try {
-      const owed = await launcherOf(w).availableFees(tok.address);
-      const prev = lastFee.get(k);
-      lastFee.set(k, owed);
-      if (prev !== undefined && owed > prev) {
-        await notifyAll(
-          `🪙 <b>Fee nambah</b> +${ethv(owed - prev)}\n` +
-            `${esc(w.name)} · siap claim: <b>${ethv(owed)}</b>\nClaim di /claim`,
-        );
+      for (const { pair, owed } of (await feeGroups(w)).groups) {
+        const k = `${w.address}:${pair.address}`.toLowerCase();
+        const prev = lastFee.get(k);
+        lastFee.set(k, owed);
+        if (prev !== undefined && owed > prev) {
+          await notifyAll(
+            `🪙 <b>Fee nambah</b> +${pairv(owed - prev, pair)}\n` +
+              `${esc(w.name)} · siap claim: <b>${pairv(owed, pair)}</b>\nClaim di /claim`,
+          );
+        }
       }
     } catch (e) {
       console.error("poll fee", w.address, errMsg(e));
@@ -842,7 +997,11 @@ function loop(fn: () => Promise<void>, ms: number) {
 }
 
 // ================= start =================
-bot.catch((err) => console.error("Bot error:", err.error));
+bot.catch(async (err) => {
+  console.error("Bot error:", errMsg(err.error));
+  // Jangan diem aja: kasih tau errornya di chat
+  await err.ctx.reply(`❌ Error: ${esc(errMsg(err.error))}`, html).catch(() => {});
+});
 
 await bot.api.setMyCommands(COMMANDS);
 await refreshEthUsd(); // harga awal biar USD langsung muncul
